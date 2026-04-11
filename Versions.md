@@ -1,34 +1,50 @@
-# Master Control Orchestration Server Versions
+# Master Control Orchestration Server — Versions
 
-The project uses semantic versioning with automated version bumps on every
-push to `main`. The version agent analyzes commit history to determine the
-appropriate bump level (patch, minor, or major).
+![scheme](https://img.shields.io/badge/scheme-semver-00f6ff?style=flat-square) ![strategy](https://img.shields.io/badge/strategy-patch%20on%20main-00aacc?style=flat-square)
 
-## Current Release
+Semantic versioning, automated bumps on every push to `main`. The version agent 
+analyzes commit history to decide between patch / minor / major.
 
-| Property | Value |
+---
+
+## Current release
+
+| Field | Value |
 | --- | --- |
-| Version | `v0.2.6` |
-| Released | `2026-04-11` |
-| Summary | Automated patch release for Master Control Orchestration Server. |
+| **Version** | `v0.2.7` |
+| **Released** | `2026-04-11` |
+| **Summary** | Automated patch release for Master Control Orchestration Server. |
 
-## Versioning Scheme
+### Highlights
 
-- **Patch** (`0.1.x`): Bug fixes, documentation updates, metadata changes.
-- **Minor** (`0.x.0`): New features, new modules, capability additions.
-- **Major** (`x.0.0`): Breaking changes requiring consumer adaptation.
+- docs(wiki): overhaul wiki agent and source pages (flynn33)
+
+---
+
+## Versioning scheme
+
+| Bump | When | Examples |
+| --- | --- | --- |
+| **Patch** `0.1.x` | Bug fixes, doc updates, metadata | `0.2.0 → 0.2.1` |
+| **Minor** `0.x.0` | New features, new modules, capabilities | `0.2.5 → 0.3.0` |
+| **Major** `x.0.0` | Breaking changes | `0.9.0 → 1.0.0` |
 
 Versions are tracked in `VERSION.json` and tagged as GitHub Releases.
 
-## Release Documents
+---
 
-- [Version Index](../versions/index.md) — Full list of all releases.
-- [Latest Release Notes](../versions/latest.md) — Notes for the current release.
+## Release artifacts
 
-## Recent Releases
+- [Version Index](../versions/index.md) — full list of releases
+- [Latest Release Notes](../versions/latest.md) — notes for the current release
+
+---
+
+## Recent releases
 
 | Version | Date | Summary |
 | --- | --- | --- |
+| `v0.2.7` | `2026-04-11` | Automated patch release for Master Control Orchestration Server. |
 | `v0.2.6` | `2026-04-11` | Automated patch release for Master Control Orchestration Server. |
 | `v0.2.5` | `2026-04-11` | Automated patch release for Master Control Orchestration Server. |
 | `v0.2.4` | `2026-04-11` | Automated patch release for Master Control Orchestration Server. |
@@ -44,5 +60,9 @@ Versions are tracked in `VERSION.json` and tagged as GitHub Releases.
 | `v0.1.61` | `2026-04-10` | Automated patch release for Master Control Orchestration Server. |
 | `v0.1.60` | `2026-04-10` | Automated patch release for Master Control Orchestration Server. |
 | `v0.1.59` | `2026-04-03` | Automated patch release for Master Control Orchestration Server. |
+| `v0.1.58` | `2026-04-03` | Automated patch release for Master Control Orchestration Server. |
+| `v0.1.57` | `2026-04-03` | Automated patch release for Master Control Orchestration Server. |
+| `v0.1.56` | `2026-04-03` | Automated patch release for Master Control Orchestration Server. |
+| `v0.1.55` | `2026-04-03` | Automated patch release for Master Control Orchestration Server. |
 
-See also: [Automation](Automation) | [Operations](Operations)
+See also: [Automation](Automation) · [Operations](Operations)
