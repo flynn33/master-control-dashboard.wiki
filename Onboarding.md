@@ -167,7 +167,7 @@ flowchart LR
     classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
     classDef client fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
 
-    Service[OnboardingProfileService<br/>/api/onboarding/{clientType}]:::accent
+    Service["OnboardingProfileService<br/>/api/onboarding/{clientType}"]:::accent
 
     Service --> ClaudeCode[/claude-code/]:::client
     Service --> Codex[/codex/]:::client
