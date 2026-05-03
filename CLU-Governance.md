@@ -1,126 +1,160 @@
-# Master Control Orchestration Server — CLU Governance
+# CLU Governance
 
-![module](https://img.shields.io/badge/module-com.mastercontrol.command--logic--unit-00f6ff?style=flat-square)
+![phase](https://img.shields.io/badge/landed-PHASE--05-00aacc?style=flat-square)
+![bundles](https://img.shields.io/badge/platforms-windows%20%E2%80%A2%20macos%20%E2%80%A2%20ios-1cf2c1?style=flat-square)
+![integrity](https://img.shields.io/badge/integrity-sha256-00f6ff?style=flat-square)
+![role](https://img.shields.io/badge/role-distributor%2C%20not%20auth-5a00e8?style=flat-square)
 
-**Command Logic Unit** (CLU) is a first-class Forsetti **service module**, not a UI tab. 
-It owns governance posture, rule evaluation, role routing, Apple operations, and 
-platform-governance execution. The shell and browser admin UI both *read* CLU state 
-from the runtime — they never duplicate governance logic locally.
+CLU (Command Logic Unit) is the **governance distributor and decision module**. It hands LAN AI clients Forsetti-aligned governance bundles (one per platform) and evaluates governance decisions for governed actions. **CLU is not an authentication system** — ADR-002 §1 forbids using it as a per-client app-layer auth gate on the AI-client surface.
+
+For the operator-side approval queue and the per-client governance posture from ADR-001, see [Governance](Governance).
 
 ---
 
-## What CLU is responsible for
+## 1. Two governance surfaces
 
 ```mermaid
-mindmap
-  root((CLU))
-    Posture
-      Findings
-      Health
-      Roles
-    Rules
-      Resource limits
-      Action allow/deny
-      Provider routing
-    Apple operations
-      Build / test / archive
-      Sign / notarize / staple
-      Replay / history
-    Platform governance
-      Windows lane
-      macOS lane
-      iOS lane
+flowchart LR
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef sub fill:#0a1018,stroke:#5A00E8,color:#A8DCFF;
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+
+    subgraph AIClient[AI-client governance — gateway-first]
+        Bundles[GovernanceBundleService<br/>per-platform bundle distribution]:::accent
+        Profile[GovernanceProfileSummary]:::accent
+        Decisions[Decision endpoint<br/>per-action evaluator]:::accent
+    end
+
+    subgraph Operator[Operator governance — ADR-001]
+        Queue[Approval queue<br/>15 governance action kinds]:::sub
+        ProfileSnapshot[Live posture<br/>rules + outcomes]:::sub
+    end
+
+    AIClients[/Claude Code, Codex, Grok, ChatGPT/]:::good
+    OperatorOps[/Browser dashboard /<br/>WinUI Settings/]:::good
+
+    AIClients -->|"GET /api/governance/bundles/{platform}"| Bundles
+    AIClients -->|"GET /api/governance/profile"| Profile
+    AIClients -->|"GET /api/governance/decisions"| Decisions
+    OperatorOps --> Queue
+    OperatorOps --> ProfileSnapshot
 ```
 
----
-
-## Module identity
-
-| | |
-| --- | --- |
-| **Module ID** | `com.mastercontrol.command-logic-unit` |
-| **Manifest** | `src/MasterControlModules/Resources/ForsettiManifests/CommandLogicUnitModule.json` |
-| **Profile** | `resources/clu/governance-profile.json` |
-| **Service interface** | `ICommandLogicUnitService` in `include/MasterControl/MasterControlContracts.h` |
-| **Implementation** | `CommandLogicUnitService` in `src/MasterControlApp/MasterControlRuntime.cpp` |
+Each surface stays distinct. AI clients consume governance content as data and apply it client-side. Operators see the same content plus the approval queue for governed actions.
 
 ---
 
-## API surface
+## 2. Governance bundle structure
 
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/clu` | Posture + findings + roles + rules |
-| `GET` | `/api/clu/tools` | Governance tool descriptors |
-| `GET` | `/api/clu/apple-operations` | Apple queue + history |
-| `POST` | `/api/clu/execute` | Execute a governance tool |
-| `POST` | `/api/clu/apple-operations/cancel` | Cancel a queued Apple operation |
+A bundle is a single JSON document handed to a LAN AI client at first connect.
 
-**Tool execution request:**
-
-```json
-{
-  "toolId": "windows.architecture.validate",
-  "moduleId": "com.mastercontrol.command-logic-unit",
-  "parameters": { "scope": "current" }
-}
+```mermaid
+classDiagram
+    class GovernanceBundle {
+        +string platform
+        +string forsettiFrameworkVersion
+        +string agenticCodingFrameworkVersion
+        +string cluSchemaVersion
+        +string instructionsMarkdown
+        +nlohmann::json rulesJson
+        +nlohmann::json decisionPolicy
+        +string checksum
+        +string generatedAt
+    }
 ```
 
-**Tool execution result:**
+| Field | Meaning |
+|---|---|
+| `platform` | `windows` / `macos` / `ios` |
+| `forsettiFrameworkVersion` | Read from the vendored Forsetti framework's `forsetti-instructions.json` |
+| `agenticCodingFrameworkVersion` | The Forsetti-Framework-for-Agentic-Coding version being applied |
+| `cluSchemaVersion` | The CLU governance schema version this bundle conforms to |
+| `instructionsMarkdown` | Human-readable Forsetti / agentic-coding instructions; AI clients read this directly |
+| `rulesJson` | Machine-readable rules array — what the client should + should not do |
+| `decisionPolicy` | Per-action decision policy (which actions need operator approval, which auto-approve) |
+| `checksum` | sha256 of the canonical bundle bytes |
+| `generatedAt` | ISO-8601 UTC timestamp |
 
-```json
-{
-  "succeeded": true,
-  "toolId": "windows.architecture.validate",
-  "summary": "validation passed",
-  "findings": [],
-  "logs": [ ... ],
-  "latencyMs": 142
-}
+The checksum lets clients detect bundle drift between releases.
+
+---
+
+## 3. Bundle distribution flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as AI client
+    participant Service as GovernanceBundleService
+    participant Profile as resources/clu/governance-profile.json
+    participant Forsetti as Forsetti-Framework-Windows-main/
+
+    Client->>Service: GET /api/governance/bundles/windows
+
+    Service->>Profile: load profile JSON
+    Profile-->>Service: rules, action kinds, decision policy
+    Service->>Forsetti: load forsetti-instructions.json (read-only)
+    Forsetti-->>Service: framework version + instructions
+
+    Service->>Service: build instructionsMarkdown<br/>+ rulesJson + decisionPolicy
+    Service->>Service: compute sha256 checksum
+    Service-->>Client: GovernanceBundle JSON
 ```
 
----
-
-## Role routing
-
-CLU is the broker for provider responsibility routing. Operators assign roles 
-(e.g. `planner`, `coder`, `reviewer`, `recon`, `scribe`) to providers via Auto-Connect 
-or directly through `/api/providers/assignments`. CLU then forwards requests for those 
-roles to the assigned provider.
-
-| Role | Typical model | Notes |
-| --- | --- | --- |
-| `planner` | High-context reasoning model | Long-form planning, architecture decisions |
-| `coder` | Code-tuned model | Implementation work |
-| `reviewer` | Slower, careful model | Diff review, security scanning |
-| `scribe` | Cheaper, fast model | Documentation, summaries |
-| `recon` | Search/embedding-friendly model | Codebase exploration |
+The vendored Forsetti framework is **read-only**. ADR-002 §11 / FORBIDDEN-CONTRACT §5.1 forbid any modification.
 
 ---
 
-## Platform governance lanes
+## 4. CLU is not an authentication system
 
-CLU runs governance per **target platform**, not per host OS:
+ADR-002 §1 is explicit: the LAN AI-client gateway surface uses `auth=none`. CLU governs **what actions are governed** — it does not gate **who is connected**. Trust at the connection level lives at the network layer (firewall + LAN profile).
 
-| Lane | Backed by | Tooling |
-| --- | --- | --- |
-| Windows | Local Forsetti + architecture validators | In-process |
-| macOS | Apple host (SSH or companion service) | Xcode, notarization, signing |
-| iOS | Apple host (same fabric as macOS) | Adds device control + simulator readiness |
-
-Apple operations supported:
-`build`, `test`, `archive`, `export`, `install`, `sign`, `notarize`, `staple`, `replay`, plus persisted history.
+The operator surface (ADR-001 model) does have per-client authorization via `X-MCOS-Client-Id` middleware + the nine-flag privilege model. CLU evaluates decisions against the operator-visible posture and routes high-impact actions to the approval queue.
 
 ---
 
-## Why it's a service module
+## 5. The dashboard's Governance panel
 
-Forsetti rules forbid duplicate UI shells. CLU is a *service* — it publishes state 
-and accepts commands through the runtime. The WinUI shell and browser dashboard are 
-the only UI hosts; both read CLU posture from `/api/clu`. This prevents governance 
-drift between surfaces.
+Three regions:
+
+1. **Posture card** — CLU's current posture (`pass` / `warn` / `blocked`), authority name, last-evaluated timestamp.
+2. **Governance bundles card** — three-tab strip (`windows` / `macos` / `ios`). Each tab shows bundle metadata + a direct `<a download>` link to the bundle JSON. Operators distribute the JSON to AI clients that don't auto-fetch.
+3. **Approvals + decisions** (ADR-001 operator surface) — pending approvals with Approve / Reject buttons; recent decisions with status and reason.
 
 ---
 
-See also: [Architecture](Architecture) · [Auto-Connect AI](Auto-Connect-AI) · 
-[API Reference](API-Reference) · [Sub-Agents](Sub-Agents)
+## 6. HTTP routes
+
+| Method | Route | Returns |
+|---|---|---|
+| `GET` | `/api/governance/bundles` | Index of supported platforms |
+| `GET` | `/api/governance/bundles/{platform}` | One `GovernanceBundle` JSON |
+| `GET` | `/api/governance/profile` | `GovernanceProfileSummary` (current posture) |
+| `GET` | `/api/governance/decisions` | Recent decisions snapshot |
+| `GET` | `/api/clu/approvals` | Operator approval queue (ADR-001 operator surface) |
+| `POST` | `/api/clu/approvals/{id}/approve` | Approve a pending action |
+| `POST` | `/api/clu/approvals/{id}/reject` | Reject a pending action |
+
+---
+
+## 7. The CLU action-kind taxonomy (ADR-001 operator surface)
+
+15 governance action kinds covering:
+
+- LAN client lifecycle (register, enable, disable, delete)
+- Privilege changes
+- MCP server / sub-agent create / modify / remove
+- Module enable / disable
+- Governance policy edits
+
+The full enum lives in `include/MasterControl/MasterControlModels.h` as `GovernanceActionKind`. Provider-era kinds (`ProviderExecution`, `ProviderAutonomyEnable`, `RemoteInstall`) were removed in PHASE-01.
+
+---
+
+## 8. Cross-references
+
+- **Operator approval queue + posture** → [Governance](Governance)
+- **Per-client privilege gates** → [Privileges](Privileges)
+- **Bundle distribution at first connect** → [Onboarding](Onboarding)
+- **Forsetti vendoring rules** → [ADR-002 §11](Architecture-Decisions/ADR-002-gateway-first-mcp-realignment) + FORBIDDEN-CONTRACT §5.1
+- **Schema + contract** → [`docs/implementation/CLU-GOVERNANCE-BUNDLE-CONTRACT.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/CLU-GOVERNANCE-BUNDLE-CONTRACT.md)
