@@ -1,6 +1,8 @@
 # Configuration
 
-> **Type:** Reference · **Audience:** Operators editing MCOS runtime configuration · **Version:** v0.11.0-alpha.1
+> **Type:** Reference · **Audience:** Operators editing MCOS runtime configuration · **Version:** v0.11.0-alpha.2
+
+> **New in v0.11.0-alpha.2 — `mcpGateway.tlsEnabled` / `tlsListenPort` / `tlsCertThumbprint`.** Three new optional fields enable HTTPS dual-bind on the MCP gateway. Default `tlsEnabled=false` keeps existing installs HTTP-only. See [TLS & HTTPS](TLS-and-HTTPS) for the operator-side enable flow.
 
 All runtime behaviour is controlled by a single JSON file: `mcos.config.json`. The file lives in the per-host MCOS instance directory, resolved at startup by `FileBackedConfigurationService`. Every field has a safe default — a blank or missing file is self-healed on load.
 

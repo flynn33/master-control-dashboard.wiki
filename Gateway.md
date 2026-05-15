@@ -1,6 +1,8 @@
 # Gateway
 
-> **Type:** Reference · **Audience:** Operators, integrators, and contributors working on the MCP request surface · **Version:** v0.11.0-alpha.1
+> **Type:** Reference · **Audience:** Operators, integrators, and contributors working on the MCP request surface · **Version:** v0.11.0-alpha.2
+
+> **New in v0.11.0-alpha.2 — optional TLS dual-bind.** When `cfg.mcpGateway.tlsEnabled=true` the native HTTP.sys adapter registers a second URL prefix `https://+:tlsListenPort/` (default port 8443) on the same URL group + request queue as the existing `http://+:listenPort/`. The same handler serves both. Cert binding is operator-managed via `scripts\Configure-LocalServerCert.ps1`. Strict clients (ChatGPT connector-edge, Claude.ai web, security-conscious browser extensions) that refuse plain HTTP can now connect. See [TLS & HTTPS](TLS-and-HTTPS) for the full enable flow.
 
 The MCP Gateway is the **single endpoint** every LAN AI client connects to. MCOS wraps the gateway behind a replaceable C++ interface (`IMcpGateway`) so the substrate can change without breaking any client contract. As of `v0.11.0-alpha.1` the only shipping substrate is `NativeHttpSysGatewayAdapter`, which binds directly to the Win32 HTTP.sys kernel driver — no external binary, no supervised child process. The former MCPJungle substrate is retired per [ADR-003](ADR-003-mcp-gateway-substrate-decision) and must not be referenced as a current option.
 

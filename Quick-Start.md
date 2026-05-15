@@ -1,8 +1,10 @@
 # Quick Start
 
-> **Type:** Tutorial · **Audience:** Operator on a fresh Windows host · **Time:** ~10 minutes.
+> **Type:** Tutorial · **Audience:** Operator on a fresh Windows host · **Time:** ~10 minutes (+ ~3 minutes if enabling HTTPS).
 
 End-to-end: install the MCOS MSI, verify the service comes up healthy, advertise the gateway on the LAN, onboard one AI client, and confirm a tool round-trip.
+
+> **HTTPS shortcut (v0.11.0-alpha.2+):** if your clients (ChatGPT connector-edge, Claude.ai, security-conscious extensions) refuse plain HTTP, run `scripts\Configure-LocalServerCert.ps1 -RestartService` from an elevated shell after step 1 and set `cfg.mcpGateway.tlsEnabled=true` before step 4. The onboarding profile in step 4 will then emit `https://host:8443/mcp` automatically. Full flow: [TLS & HTTPS](TLS-and-HTTPS).
 
 ---
 

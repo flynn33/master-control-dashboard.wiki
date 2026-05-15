@@ -1,6 +1,6 @@
 ### Master Control Orchestration Server
 
-`v0.11.0-alpha.1` · Internal Alpha
+`v0.11.0-alpha.2` · Internal Alpha
 `2026-05-15` · LAN MCP Gateway Host
 
 ---
@@ -10,6 +10,7 @@
 **Get started**
 - [⚡ Quick Start](Quick-Start)
 - [⚙️ Configuration](Configuration)
+- [🔐 TLS & HTTPS](TLS-and-HTTPS)
 - [🔥 Windows Firewall & LAN Mode](Windows-Firewall-LAN-Mode)
 - [📦 Packaging & MSI](Packaging-and-Gateway-Binary)
 

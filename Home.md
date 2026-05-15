@@ -1,14 +1,15 @@
 # Master Control Orchestration Server
 
-![version](https://img.shields.io/badge/version-v0.11.0--alpha.1-00f6ff?style=flat-square)
+![version](https://img.shields.io/badge/version-v0.11.0--alpha.2-00f6ff?style=flat-square)
 ![channel](https://img.shields.io/badge/channel-Internal%20Alpha-ff8c00?style=flat-square)
 ![released](https://img.shields.io/badge/released-2026--05--15-031018?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Windows%2011%20%E2%80%A2%20Server%202022-0a1018?style=flat-square)
 ![toolchain](https://img.shields.io/badge/toolchain-C%2B%2B20%20%E2%80%A2%20WinUI%203%20%E2%80%A2%20CMake-00aacc?style=flat-square)
 ![architecture](https://img.shields.io/badge/architecture-LAN%20MCP%20Gateway%20Host-1cf2c1?style=flat-square)
+![tls](https://img.shields.io/badge/tls-HTTPS%20dual--bind%20(optional)-5a00e8?style=flat-square)
 ![governance](https://img.shields.io/badge/governance-CLU%20%2B%20Forsetti-5a00e8?style=flat-square)
 
-> **Internal alpha — `v0.11.0-alpha.1`.** First MSI cut of the v0.11.0 line. Operator-audit items 1–7 ship as a single installable artifact; the PHASE-14 Slice A `/api/diagnostics/*` surface is live. LAN trust posture intact (`auth=none, trust=lan`); app-layer auth lands in the retail build. See [Versions § v0.11.0-alpha.1](Versions#v0110-alpha1) and [Release Gate](Release-Gate).
+> **Internal alpha — `v0.11.0-alpha.2`.** Adds optional **HTTPS dual-bind on the MCP gateway** so strict clients (ChatGPT connector-edge, Claude.ai web, security-conscious browser extensions) that refuse plain HTTP can connect. HTTP fallback on 8080 stays available; HTTPS on 8443 is added when `cfg.mcpGateway.tlsEnabled=true`. Cert is operator-managed via `scripts\Configure-LocalServerCert.ps1`. LAN trust posture intact (`auth=none, trust=lan`); transport TLS and app-layer auth are separate concerns. See [TLS & HTTPS](TLS-and-HTTPS), [Versions](Versions), and [Release Gate](Release-Gate).
 
 MCOS is a **Windows-native LAN MCP Gateway host**. External AI coding clients (Claude Code, Codex, Grok, ChatGPT, generic MCP) connect to one MCOS-advertised endpoint, consume server-generated onboarding profiles and CLU/Forsetti governance bundles, and operate against supervised MCP server and sub-agent worker pools. MCOS owns LAN discovery, governance distribution, telemetry, worker supervision, autoscaling, dashboarding, and Windows packaging.
 
