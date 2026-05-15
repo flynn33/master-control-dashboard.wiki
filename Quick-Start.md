@@ -1,204 +1,193 @@
 # Quick Start
 
-![effort](https://img.shields.io/badge/effort-15%20minutes-1cf2c1?style=flat-square)
-![requires](https://img.shields.io/badge/requires-Windows%2011%2F2022%20admin-00aacc?style=flat-square)
-![outcome](https://img.shields.io/badge/outcome-LAN%20discoverable-00f6ff?style=flat-square)
+> **Type:** Tutorial · **Audience:** Operator on a fresh Windows host · **Time:** ~10 minutes.
 
-> Install MCOS on a Windows host, run it once, verify it advertises on the LAN, and connect a first AI client.
-
-This page is the shortest path. For deeper guides, follow the cross-references in each step.
+End-to-end: install the MCOS MSI, verify the service comes up healthy, advertise the gateway on the LAN, onboard one AI client, and confirm a tool round-trip.
 
 ---
 
-## What you need
+## Prerequisites
 
-| Requirement | Why |
+| Requirement | Detail |
 |---|---|
-| Windows 11 or Windows Server 2022 | The product is a Windows-native C++20 application |
-| Administrative privileges | The MSI runs `perMachine`, registers a Windows service, and creates firewall rules |
-| At least one LAN client machine | To verify Bonjour-style discovery works end-to-end |
-| (Optional) An MCPJungle binary | The MCP gateway substrate is operator-installed (see [Packaging](Packaging-and-Gateway-Binary)). Without it, MCOS runs in **supervised-mock mode** and reports the gateway as unhealthy honestly |
+| **OS** | Windows 11 (22H2+) or Windows Server 2022 / 2025 |
+| **Privileges** | Local administrator on the host (MSI registers a service + firewall rule) |
+| **Network** | Host and LAN clients on the same trusted subnet. No NAT / VPN traversal between them. mDNS UDP/5353 reachable peer-to-peer. |
+| **MSI** | `MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi` from the [release artifact](https://github.com/flynn33/Master-Control-Orchestration-Server/releases) (23 MB, ProductVersion `0.11.0.1`) |
+| **VC++ Redist** | Bundled in the MSI — no separate install. |
+| **WiX / .NET** | **Not** required to install — only required to *build* the MSI from source. |
+
+> **LAN-trust posture.** MCOS advertises `auth=none, trust=lan`. Run it only on a subnet you control. Application-layer authentication is intentionally deferred to the retail build per the [LAN client control plane ADR](ADR-001-lan-client-control-plane).
 
 ---
 
-## The 6 steps
+## The install-to-first-call flow
 
 ```mermaid
-flowchart LR
-    classDef step fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#00f6ff', 'actorBkg': '#031827', 'actorBorder': '#5AE8FF', 'actorTextColor': '#A8DCFF', 'noteBkgColor': '#1a0a18', 'noteBorderColor': '#ff00d9', 'noteTextColor': '#ffd1f3'}}}%%
+sequenceDiagram
+    autonumber
+    actor Op as 👤 Operator
+    participant MSI as Windows Installer
+    participant SCM as Service Control Manager
+    participant Host as MCOS Service Host
+    participant LANC as LAN AI client
+    participant GW as MCP Gateway (8080/mcp)
 
-    A[1. Download or build the MSI]:::step --> B[2. Run msiexec /i ...]:::step
-    B --> C[3. Walk the install dialog<br/>shortcuts + firewall + service]:::step
-    C --> D[4. First run from Start Menu]:::step
-    D --> E[5. Verify advertising on the LAN]:::good
-    E --> F[6. Connect a first AI client]:::good
+    Op->>MSI: msiexec /i ...-alpha.1.msi /qn /l*v install.log
+    MSI->>SCM: Register MasterControlProgram (auto-start)
+    MSI->>Op: Create Start Menu + Desktop shortcuts
+    MSI->>SCM: Open firewall rules (TCP 7300 admin, TCP 8080 MCP, UDP 5353 mDNS)
+    SCM->>Host: Start MasterControlServiceHost.exe
+    Host->>Host: Boot self-test (40 rows)
+    Host->>Host: Bind admin HTTP :7300 + gateway HTTP.sys :8080
+    Host->>Host: Spawn 25 MCP + 7 sub-agent pools
+    Host-->>Op: GET /api/version → "0.11.0-alpha.1"
+    Op->>Op: Open WinUI Shell from Start Menu
+    Op->>Host: GET /api/onboarding/<client-type> (chatgpt / claude-code / codex / grok / generic)
+    Host-->>Op: Onboarding profile JSON (.mcp.json snippet)
+    Op->>LANC: Paste profile into client's MCP config
+    LANC->>GW: tools/list
+    GW->>Host: Route through IMcpGateway + lease router
+    Host-->>LANC: 126 tools
+    LANC->>GW: tools/call baseline-tools__mcos.echo
+    GW-->>LANC: echo response
+    Note over LANC,Host: Client now appears in /api/clients with fresh lastSeenUtc
 ```
 
 ---
 
-### 1. Download or build the MSI
+## Step 1 — Install
 
-If you have a release artifact, skip to step 2.
-
-To build locally from source:
-
-```powershell
-# In an elevated PowerShell session, repo root checked out to <REPO>.
-$env:VCPKG_ROOT = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\vcpkg'
-cd <REPO>
-
-cmake --preset release
-cmake --build build/release --config Release
-ctest --test-dir build/release -C Release --output-on-failure --timeout 300
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Package-MasterControlOrchestrationServer.ps1 -Preset release -SkipBuild
+```cmd
+:: From an elevated cmd / pwsh on the host
+msiexec /i MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi /qn /l*v install.log
 ```
 
-The MSI lands at:
+The MSI is silent (`/qn`); the verbose log lands at `install.log` next to the MSI. For an interactive install, double-click the MSI and walk the wizard.
 
-```
-<REPO>\dist\packages\release\MasterControlOrchestrationServer-v0.6.0-win-x64\MasterControlOrchestrationServer-v0.6.0-win-x64.msi
-```
+When the install finishes:
 
----
-
-### 2. Run the installer
-
-```powershell
-msiexec /i "<REPO>\dist\packages\release\MasterControlOrchestrationServer-v0.6.0-win-x64\MasterControlOrchestrationServer-v0.6.0-win-x64.msi"
-```
-
-For a silent install with logging:
-
-```powershell
-msiexec /i "<...>.msi" /qn /l*v "$env:TEMP\mcos-install.log"
-```
-
-The MSI:
-
-- Installs to `C:\Program Files\Master Control Orchestration Server\` (default; changeable in the dialog)
-- Registers `MasterControlServiceHost.exe` as a Windows service
-- Creates four inbound Windows Firewall rules on `Profile=Private,Domain` (operator can opt out)
-- Creates Start Menu and Desktop shortcuts (both pre-checked; operator can opt out)
-- Writes `mcos.json` configuration to `%ProgramData%\Master Control Orchestration Server\`
-
----
-
-### 3. The install dialog
-
-Five checkboxes on the **Setup Options** dialog:
-
-```
-☑ Install the Master Control Orchestration Server Windows service
-☑ Configure Windows Firewall rules for the LAN admin UI
-☑ Create Start Menu shortcut
-☑ Create Desktop shortcut
-☑ Launch the Master Control Orchestration Server Windows app after installation completes
-```
-
-| Checkbox | What gets done if checked |
+| Side effect | Where to verify |
 |---|---|
-| Service | Service registered + started |
-| Firewall | Four `New-NetFirewallRule` entries created on Private + Domain profiles. See the rule table in [Windows Firewall and LAN Mode](Windows-Firewall-LAN-Mode) |
-| Start Menu shortcut | Shortcut at `Start Menu → Master Control Orchestration Server → Master Control Orchestration Server` |
-| Desktop shortcut | Shortcut on every operator's desktop |
-| Launch on exit | Opens the WinUI shell when the installer finishes |
+| `MasterControlProgram` service registered + started | `sc query MasterControlProgram` |
+| Start Menu shortcuts | `Start → Master Control Orchestration Server` |
+| Firewall rules | `Get-NetFirewallRule -DisplayName 'MCOS *'` |
+| Persistent logs root | `%PUBLIC%\Documents\Master Control Orchestration Server\logs\` |
+
+See [Maintenance § Install](Maintenance) for repair / uninstall.
 
 ---
 
-### 4. First run
-
-The launcher (`MasterControlOrchestrationServer.exe`) brings up the WinUI shell, which talks to the locally-running service. From the Start Menu:
-
-```
-Start → Master Control Orchestration Server
-```
-
-Or, if you prefer the browser surface:
-
-```
-http://localhost:7300/
-```
-
-The browser dashboard has eleven destinations and is the realignment-canonical operator UI. See [Dashboard](Dashboard) for the tour.
-
----
-
-### 5. Verify LAN advertising
-
-From a **second machine on the same LAN**, verify Bonjour-style discovery:
+## Step 2 — Verify the runtime
 
 ```powershell
-# Windows: query the DNS-SD service type MCOS advertises
-Resolve-DnsName -Name _mcos._tcp.local -Type PTR -LlmnrFallback
+# Admin HTTP listener (port 7300)
+Invoke-RestMethod http://127.0.0.1:7300/api/version
+# → version=0.11.0-alpha.1
+
+Invoke-RestMethod http://127.0.0.1:7300/api/health/summary
+# → ok=true · gateway.state=running · pools.totalHealthyInstances=32
+
+Invoke-RestMethod http://127.0.0.1:7300/api/diagnostics/self-test
+# → passed=40 · failed=0
 ```
 
-```bash
-# macOS: live browse the service type
-dns-sd -B _mcos._tcp
-
-# Linux (avahi-utils):
-avahi-browse _mcos._tcp
-```
-
-You should see `mcos-<instance>` advertised. If you do not:
-
-1. Confirm the service is running: `Get-Service MasterControlOrchestrationServer`.
-2. Confirm the firewall rules: `Get-NetFirewallRule -DisplayName 'MCOS *'`.
-3. Confirm the network profile is Private or Domain (not Public): `Get-NetConnectionProfile`.
-4. Open the **Discovery** destination in the dashboard — it shows what MCOS thinks it is advertising. If it advertises nothing, [Troubleshooting](Troubleshooting#lan-discovery) covers the failure modes.
+If any of these fail, jump to [Troubleshooting § Service won't start](Troubleshooting).
 
 ---
 
-### 6. Connect a first AI client
+## Step 3 — Confirm LAN discovery is advertising
 
-Each AI coding client connects differently. MCOS generates per-client-type onboarding profiles served at `/api/onboarding/{clientType}`:
+The runtime publishes a JSON beacon at `/api/discovery` listing the DNS-SD service types, the gateway URL, and the per-client onboarding endpoints.
 
-| Client type | Profile URL | Common destination |
+```powershell
+Invoke-RestMethod http://127.0.0.1:7300/api/discovery |
+    Select-Object product, role, trust, auth, serverIpAddress, version,
+                  @{n='gatewayUrl';     e={$_.gateway.mcpUrl}},
+                  @{n='capabilities';   e={$_.capabilities -join ','}}
+```
+
+Expected output:
+
+```text
+product         : MCOS
+role            : mcp-gateway-host
+trust           : lan
+auth            : none
+serverIpAddress : 192.168.1.7
+version         : 0.11.0-alpha.1
+gatewayUrl      : http://192.168.1.7:8080/mcp
+capabilities    : mcp-gateway,native-adapter,dns-sd,udp-beacon,forsetti-governance,clu,mcp-2025-03-26
+```
+
+From a LAN peer, the gateway should resolve via `_mcos-mcp._tcp.local` (macOS / iOS Bonjour stack) or via the UDP-5353 beacon (Windows). See [LAN Discovery](LAN-Discovery) for the full TXT-field list.
+
+---
+
+## Step 4 — Onboard one AI client
+
+Pick the client type and pull its onboarding profile:
+
+| Client | URL |
+|---|---|
+| Claude Code | `GET http://<host>:7300/api/onboarding/claude-code` |
+| Codex | `GET http://<host>:7300/api/onboarding/codex` |
+| Grok | `GET http://<host>:7300/api/onboarding/grok` |
+| ChatGPT (connector-edge) | `GET http://<host>:7300/api/onboarding/chatgpt` |
+| Generic MCP | `GET http://<host>:7300/api/onboarding/generic` |
+
+Each profile contains a ready-to-paste `.mcp.json` snippet (or equivalent config) plus verification steps. See [Onboarding](Onboarding) for per-client walk-throughs.
+
+For Claude Code specifically, you can drive the entire onboarding from inside a Claude Code session via the bundled plugin — see [Claude Code Plugin](Claude-Code-Plugin).
+
+---
+
+## Step 5 — Round-trip one MCP tool
+
+From the LAN-peer client, after the profile is installed:
+
+1. List tools — should return **126** entries (25 MCP pools × N tools + 7 sub-agent pools × N tools).
+2. Call `baseline-tools__mcos.echo` with `{ "message": "hello mcos" }`.
+3. Receive `{ "echoed": "hello mcos", "atUtc": "<timestamp>" }`.
+
+Back on the host:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:7300/api/clients |
+    Select-Object -ExpandProperty clients |
+    Format-Table id, name, enabled, lastSeenUtc
+```
+
+The connected client should appear with `lastSeenUtc` within the last few seconds. That is the **alpha acceptance signal** — protocol handshake works, tool routing works, lease router awards leases correctly, telemetry records the session.
+
+---
+
+## What's running now
+
+After a successful Quick Start the host has:
+
+| Surface | Port | Purpose |
 |---|---|---|
-| Claude Code | `http://<host>:7300/api/onboarding/claude-code` | `.mcp.json` fragment |
-| Codex | `http://<host>:7300/api/onboarding/codex` | Streamable HTTP MCP entry |
-| Grok | `http://<host>:7300/api/onboarding/grok` | xAI MCP entry |
-| ChatGPT (connector-edge) | `http://<host>:7300/api/onboarding/chatgpt` | manual, with caveats |
-| Generic MCP client | `http://<host>:7300/api/onboarding/generic-mcp` | URL + transport flag |
-
-The dashboard's **Onboarding** destination presents the same profiles with copy-to-clipboard snippets. For full details and copyable examples, see [Onboarding](Onboarding).
-
----
-
-## Smoke test (~30 seconds)
-
-After install:
-
-```powershell
-# Bootstrapper preflight – validates payload + service + firewall + registry
-& "C:\Program Files\Master Control Orchestration Server\MasterControlBootstrapper.exe" preflight --json-output
-
-# Console-mode runtime – exercises the HTTP API without taking the service down
-& "C:\Program Files\Master Control Orchestration Server\MasterControlServiceHost.exe" --console
-```
-
-Then in another terminal:
-
-```powershell
-# health check
-Invoke-RestMethod http://localhost:7300/api/health | ConvertTo-Json
-
-# discovery document
-Invoke-RestMethod http://localhost:7300/api/discovery | ConvertTo-Json -Depth 6
-
-# gateway status (will show supervised-mock if no MCPJungle binary)
-Invoke-RestMethod http://localhost:7300/api/gateway/status | ConvertTo-Json
-```
-
-Ctrl+C to stop the console-mode runtime; the Windows service keeps running.
+| Admin HTTP listener | TCP 7300 | Operator-facing REST API + browser dashboard |
+| MCP Gateway (HTTP.sys) | TCP 8080 | LAN AI clients connect here for `tools/list` and `tools/call` |
+| mDNS responder | UDP 5353 | DNS-SD advertisement for `_mcos-mcp._tcp.local` |
+| UDP beacon | UDP 7301 | Lightweight discovery beacon for non-mDNS hosts |
+| Persistent diagnostics | filesystem | `%PUBLIC%\Documents\Master Control Orchestration Server\logs\<component>\events.jsonl` |
 
 ---
 
 ## Where to next
 
-- **Onboard your first AI client** → [Onboarding](Onboarding)
-- **Tune ports, instance name, advertising** → [Architecture](Architecture#configuration) or **Settings** in the WinUI shell
-- **Set up the gateway substrate** → [Gateway](Gateway) and [Packaging and Gateway Binary](Packaging-and-Gateway-Binary)
-- **Roll out to additional hosts** → [Operations](Operations)
-- **Diagnose problems** → [Troubleshooting](Troubleshooting)
+- [Configuration](Configuration) — every field of `mcos.config.json` and what changing it does.
+- [Worker Pools](Worker-Pools) — the 7-state lifecycle, lease routing, and how to add / drain / scale a pool.
+- [Gateway](Gateway) — `IMcpGateway` substrate detail, request lifecycle, why the native adapter is the only shipping option.
+- [Telemetry & Activity](Telemetry-and-Activity) — what's persisted, what's in-memory-only, and how the v0.11.0 `/api/diagnostics/*` surface aggregates / exports it.
+- [Dashboard](Dashboard) — the WinUI Shell and the browser dashboard. Tron palette, live activity, per-pool sparklines.
+- [Troubleshooting](Troubleshooting) — symptom → root cause → fix.
+
+---
+
+## Related pages
+
+[Configuration](Configuration) · [Maintenance](Maintenance) · [Onboarding](Onboarding) · [LAN Discovery](LAN-Discovery) · [Windows Firewall & LAN Mode](Windows-Firewall-LAN-Mode) · [Troubleshooting](Troubleshooting)

@@ -1,359 +1,305 @@
-# Master Control Orchestration Server — LAN Clients
+# LAN Clients
 
-![phase](https://img.shields.io/badge/introduced-Phase%203-00f6ff?style=flat-square)
-![identity](https://img.shields.io/badge/identity-X--MCOS--Client--Id-00aacc?style=flat-square)
-![auth](https://img.shields.io/badge/auth-trusted%20LAN-5a00e8?style=flat-square)
-![persistence](https://img.shields.io/badge/persistence-AppConfiguration-1cf2c1?style=flat-square)
+> **Type:** Reference · **Audience:** Operators managing AI client identity and privileges on the LAN · **Version:** v0.11.0-alpha.1
 
-A **LAN client** is a server-side record of one external AI coding agent that connects to MCOS over the LAN. The record carries identity, privileges, autonomous-mode state, and last-seen liveness. Identity is by `clientId` alone; no tokens or shared secrets are exchanged on the trusted LAN per [ADR-001](ADR-001-lan-client-control-plane).
+A **LAN client** is a server-side record representing one external AI agent that connects to MCOS over the trusted LAN. The record tracks identity, privileges, enabled/disabled state, and last-seen timestamps. Identity is by `id` alone — the LAN is trusted, no tokens or shared secrets are exchanged. App-layer authentication is intentionally deferred to the retail build.
 
----
-
-## 1. The mental model
-
-```mermaid
-flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef client fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
-
-    Op((👤 Operator)) -- "registers" --> Roster
-
-    subgraph MCOS[Master Control Orchestration Server]
-        Roster[(LAN Client Roster<br/>persisted in AppConfiguration)]:::accent
-        Privileges[Privilege flags +<br/>autonomous mode]:::accent
-        Bundle[Config Bundle issuer]:::good
-    end
-
-    Roster --> Privileges
-    Roster -- "feeds" --> Bundle
-
-    Bundle -- "GET /api/clients/{id}/config" --> Op
-    Op -- "ships bundle" --> Agent
-    Agent[/AI agent on host A/]:::client
-    Agent -- "X-MCOS-Client-Id: alpha<br/>on every request" --> Roster
-```
-
-**Identity is by clientId.** The LAN is trusted; there are no tokens. Re-issuing a bundle is operator-driven, not clock-bound.
-
-**Privileges are per-client.** Nine boolean flags + one autonomous-mode flag. Default is read-only.
-
-**Use is universal.** Any authenticated client may invoke any MCP server or sub-agent in the catalog. Mutation is the only thing that's gated.
+A client record is **created automatically** the first time an agent makes an MCP request through the gateway carrying an `X-MCOS-Client-Id` header. The operator then controls the record: enabling, disabling, adjusting privileges, or removing it.
 
 ---
 
-## 2. The data model
-
-```cpp
-// include/MasterControl/LanClient.h
-
-struct LanClient final {
-    std::string clientId;        // operator-authored slug, lower-case-normalized
-    std::string displayName;     // human-readable label
-    std::string clientType;      // free-form: "claude_code", "codex", "grok", any
-    std::string hostName;        // informational, last self-reported
-    std::string networkAddress;  // informational, last observed
-    bool enabled = true;
-    LanClientPrivileges privileges{};   // see Privileges page
-    bool autonomousMode = false;        // see Governance, CLU-C009
-    std::string createdAtUtc;
-    std::string lastSeenUtc;
-    std::string disabledAtUtc;
-};
-```
+## Client data model
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 classDiagram
-    class LanClient {
-        +clientId: string
-        +displayName: string
-        +clientType: string
-        +hostName: string
-        +networkAddress: string
-        +enabled: bool
-        +privileges: LanClientPrivileges
-        +autonomousMode: bool
-        +createdAtUtc: string
-        +lastSeenUtc: string
-        +disabledAtUtc: string
+    class Client {
+        +string id
+        +string name
+        +string clientType
+        +bool enabled
+        +LanClientPrivileges privileges
+        +string firstSeenUtc
+        +string lastSeenUtc
+        +string disabledAtUtc
     }
+
     class LanClientPrivileges {
-        +canCreateMcpServers
-        +canModifyMcpServers
-        +canRemoveMcpServers
-        +canCreateSubAgents
-        +canModifySubAgents
-        +canRemoveSubAgents
-        +canManageClients
-        +canManageModules
-        +canChangeGovernancePolicy
+        +bool canCreateMcpServers
+        +bool canModifyMcpServers
+        +bool canRemoveMcpServers
+        +bool canCreateSubAgents
+        +bool canModifySubAgents
+        +bool canRemoveSubAgents
+        +bool canManageClients
+        +bool canManageModules
+        +bool canChangeGovernancePolicy
     }
-    class AppConfiguration {
-        +lanClients: vector~LanClient~
-    }
-    AppConfiguration *-- LanClient : "lanClients[]"
-    LanClient *-- LanClientPrivileges
+
+    Client *-- LanClientPrivileges : embedded
 ```
 
-The roster persists in `AppConfiguration::lanClients` and survives service restart. Disabled clients keep their record so an operator can re-enable them later.
+| Field | Notes |
+| --- | --- |
+| `id` | Operator-defined slug, lower-case normalized. Also the `X-MCOS-Client-Id` header value. |
+| `name` | Human-readable display label |
+| `clientType` | Free-form tag: `claude-code`, `codex`, `grok`, or any string |
+| `enabled` | When `false`, the gateway rejects the client's header with HTTP 403 |
+| `privileges` | Nine boolean capability flags — all default to `false` on auto-registration |
+| `lastSeenUtc` | Updated on every authenticated request or heartbeat |
+| `firstSeenUtc` | Set when the record is first created |
+| `disabledAtUtc` | Set by `POST /api/clients/{id}/disable`; cleared on re-enable |
 
 ---
 
-## 3. Lifecycle state machine
+## Client lifecycle
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 stateDiagram-v2
-    [*] --> Registered: POST /api/clients
-
-    Registered --> Active: implicit (enabled = true)
-    Active --> Disabled: POST /api/clients/{id}/disable<br/>(sets disabledAtUtc)
-    Disabled --> Active: POST /api/clients/{id}/enable<br/>(clears disabledAtUtc)
-
-    Active --> Active: POST /api/clients<br/>(upsert)<br/>updates record
-    Active --> Active: POST /api/clients/{id}/privileges
-    Active --> Active: POST /api/clients/{id}/autonomous-mode
-
-    Active --> [*]: DELETE /api/clients/{id}<br/>removes record
-    Disabled --> [*]: DELETE /api/clients/{id}
+    direction LR
+    [*] --> AutoRegistered : First MCP request with X-MCOS-Client-Id\n(auto-registration, enabled=true, all privileges=false)
+    AutoRegistered --> Privileged : POST /api/clients/id/privileges\n(operator grants flags)
+    Privileged --> AutoRegistered : POST /api/clients/id/privileges\n(all flags revoked)
+    AutoRegistered --> Disabled : POST /api/clients/id/disable
+    Privileged --> Disabled : POST /api/clients/id/disable
+    Disabled --> AutoRegistered : POST /api/clients/id/enable
+    Disabled --> Removed : DELETE /api/clients/id
+    AutoRegistered --> Removed : DELETE /api/clients/id
+    Privileged --> Removed : DELETE /api/clients/id
+    Removed --> [*]
 ```
 
-### State semantics
-
-| State | `enabled` | Header behavior |
+| State | `enabled` | Effect on requests |
 | --- | --- | --- |
-| **Registered → Active** | `true` | `X-MCOS-Client-Id` resolves to real-client context. Privileges enforced. |
-| **Disabled** | `false` | `X-MCOS-Client-Id` rejected with HTTP 403 before any handler runs. |
-| **Removed** | (record gone) | `X-MCOS-Client-Id` falls through to operator-fallback context. |
+| `AutoRegistered` | `true` | Requests proceed with default (read-only) privileges |
+| `Privileged` | `true` | Requests proceed with operator-granted privilege flags |
+| `Disabled` | `false` | `X-MCOS-Client-Id` header rejected with HTTP 403 before handler runs |
+| `Removed` | record gone | Header falls through to operator-fallback context (full privileges) |
 
-> **Important:** removing a client is not the same as disabling it. A removed clientId is **unknown** to the roster — and an unknown header falls through to operator-fallback (full privileges). Disable, don't remove, when revoking access.
-
----
-
-## 4. Lifecycle endpoints
-
-| Method | Route | Privilege | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/clients` | none | List the full LAN client roster |
-| `GET` | `/api/clients/{id}` | none | Single-client lookup |
-| `POST` | `/api/clients` | `canManageClients` | Register or update a client |
-| `POST` | `/api/clients/{id}/disable` | `canManageClients` | Soft-disable (preserves the record + sets `disabledAtUtc`) |
-| `POST` | `/api/clients/{id}/enable` | `canManageClients` | Re-enable a previously disabled client |
-| `DELETE` | `/api/clients/{id}` | `canManageClients` | Remove the client from the roster |
-| `POST` | `/api/clients/{id}/privileges` | `canManageClients` | Replace the privilege struct atomically |
-| `POST` | `/api/clients/{id}/autonomous-mode` | `canManageClients` | Toggle autonomous mode (CLU-C009 gates enable) |
-| `GET` | `/api/clients/{id}/config` | none | Issue the [Client Config Bundle](Client-Config-Bundle) |
-
-All `POST/DELETE` routes additionally pass through CLU enforcement after the privilege gate. See [Governance](Governance).
+> **Warning:** Removing a client record is not the same as disabling it. A removed `id` is unknown to the roster and falls through to operator-fallback with full privileges. Use **disable**, not delete, when revoking access.
 
 ---
 
-## 5. Identification on every request
-
-Once registered, the AI agent identifies itself on **every** outbound request to MCOS:
-
-```
-X-MCOS-Client-Id: claude-code-jdaley-wks
-```
-
-The header is **case-insensitive** per RFC 7230. Phase 6 middleware resolves the header against the registry and produces an `AuthenticatedRequestContext` carrying the client record, privileges, and autonomous-mode flag.
+## First connect — how a client appears
 
 ```mermaid
-flowchart TB
-    classDef ok fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef warn fill:#1f1a08,stroke:#FFC857,color:#ffe0a0;
-    classDef bad fill:#1f0a0c,stroke:#FF6A80,color:#ffd0d4;
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+sequenceDiagram
+    autonumber
+    participant Agent as AI agent (LAN)
+    participant GW as MCP Gateway :8080
+    participant MCOS as MCOS admin :7300
+    participant Op as Operator
 
-    A[Incoming HTTP request]
-    B{Header present?}
-    C{Found in roster?}
-    D{Client enabled?}
+    Agent->>GW: POST /mcp  tools/list\n(no X-MCOS-Client-Id yet)
+    GW-->>Agent: tool list (operator-fallback context)
 
-    Op[Operator-fallback context<br/>all privileges]:::ok
-    Real[Real-client context<br/>privileges from record]:::ok
-    Reject[HTTP 403<br/>"LAN client is disabled"]:::bad
+    note over Agent: Agent onboards via /api/onboarding/{type}\nand gets its assigned clientId.
 
-    A --> B
-    B -- no --> Op
-    B -- yes --> C
-    C -- no, unknown --> Op
-    C -- yes --> D
-    D -- yes --> Real
-    D -- no --> Reject
+    Agent->>GW: POST /mcp  tools/call\nX-MCOS-Client-Id: claude-code-jd-wks
+    GW->>MCOS: resolve clientId
+    MCOS->>MCOS: id unknown -- auto-register\n(enabled=true, all privileges=false)
+    GW-->>Agent: tool result
+
+    Op->>MCOS: GET /api/clients
+    MCOS-->>Op: [..., {id: claude-code-jd-wks, enabled: true, privileges: all false}]
+
+    Op->>MCOS: POST /api/clients/claude-code-jd-wks/privileges\n{canCreateMcpServers: true}
+    MCOS-->>Op: 200 privileges updated
+
+    Agent->>MCOS: POST /api/runtime/mcp-servers\nX-MCOS-Client-Id: claude-code-jd-wks
+    MCOS->>MCOS: privilege check: canCreateMcpServers=true -- allow
+    MCOS-->>Agent: 200 created
 ```
-
-### Resolution outcomes
-
-| Header | Roster lookup | Resulting context |
-| --- | --- | --- |
-| Missing | n/a | **Operator-fallback** — every privilege granted |
-| Present, unknown | not found | **Operator-fallback** |
-| Present, known, enabled | found | **Real-client** — privileges from record, last-seen updated |
-| Present, known, **disabled** | found, `enabled = false` | **HTTP 403** — never enters route handler |
-
-> **Tip — operator-fallback is intentional.** It lets the browser dashboard and ad-hoc curl work without an operator-login flow. On a hardened LAN where this matters, set `bindAddress` to a non-wildcard interface and rely on network-level controls.
 
 ---
 
-## 6. Heartbeat
+## API route catalog
 
-Identified clients should call `POST /api/client/heartbeat` at least every 60 seconds. Any authenticated request implicitly updates `lastSeenUtc`, so an actively-working agent doesn't strictly need a separate heartbeat — the dedicated endpoint exists for clients in idle states that want to remain on the live roster.
+All routes are on the admin listener (`:7300`).
 
-```bash
-curl -X POST -H "X-MCOS-Client-Id: claude-code-jdaley-wks" \
-     http://127.0.0.1:7300/api/client/heartbeat
+| Method | Route | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/clients` | List all client records |
+| `GET` | `/api/clients/{id}` | Single client lookup |
+| `POST` | `/api/clients` | Manually register or update a client record |
+| `POST` | `/api/clients/{id}/privileges` | Replace the full privilege struct (POST replaces; omitted flags default to `false`) |
+| `POST` | `/api/clients/{id}/enable` | Re-enable a disabled client |
+| `POST` | `/api/clients/{id}/disable` | Soft-disable (preserves record, sets `disabledAtUtc`) |
+| `DELETE` | `/api/clients/{id}` | Remove the client record entirely |
+
+> **Note (v0.10.20):** `POST /api/clients/{id}/privileges` and `POST /api/clients` support the `droppedKeys` diagnostic. If the request body contains unknown top-level keys, the response includes an additive `droppedKeys` array listing them. The update still proceeds for the known fields — this is informational only.
+
+---
+
+## Privilege flags
+
+`POST /api/clients/{id}/privileges` **replaces** the entire privilege struct atomically. Fields you omit default to `false`.
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart LR
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+
+    Req[Privileged request\nX-MCOS-Client-Id]:::core
+    PrivGate{Privilege gate\nclientId resolved?}:::core
+    P1[canCreateMcpServers\ncanModifyMcpServers\ncanRemoveMcpServers]:::pool
+    P2[canCreateSubAgents\ncanModifySubAgents\ncanRemoveSubAgents]:::pool
+    P3[canManageClients\ncanManageModules\ncanChangeGovernancePolicy]:::gov
+    CLU[CLU enforcement\nlayered above privilege gate]:::gov
+    Allow[Handler proceeds]:::pool
+    Deny[HTTP 403]:::gov
+
+    Req --> PrivGate
+    PrivGate -->|enabled=false| Deny
+    PrivGate -->|flag=false| Deny
+    PrivGate -->|flag=true| P1
+    PrivGate -->|flag=true| P2
+    PrivGate -->|flag=true| P3
+    P1 --> CLU
+    P2 --> CLU
+    P3 --> CLU
+    CLU --> Allow
 ```
 
-Response:
+| Flag | What it gates |
+| --- | --- |
+| `canCreateMcpServers` | `POST /api/runtime/mcp-servers` |
+| `canModifyMcpServers` | PATCH/PUT on existing MCP server entries |
+| `canRemoveMcpServers` | `DELETE /api/runtime/mcp-servers/{id}` |
+| `canCreateSubAgents` | `POST /api/runtime/sub-agents` |
+| `canModifySubAgents` | Modify sub-agent definitions |
+| `canRemoveSubAgents` | Remove sub-agent definitions |
+| `canManageClients` | All `/api/clients` mutation routes |
+| `canManageModules` | Module-level management routes |
+| `canChangeGovernancePolicy` | Governance bundle and policy mutation |
+
+All mutation routes additionally pass through CLU enforcement after the privilege gate. See [Governance](Governance).
+
+---
+
+## Operator workflows
+
+### List all clients
+
+```powershell
+Invoke-RestMethod http://localhost:7300/api/clients |
+  Format-Table id, name, enabled, lastSeenUtc -AutoSize
+```
+
+### Manually pre-register a client
+
+Auto-registration happens on first MCP request, but you can pre-register before the client connects:
+
+```powershell
+$body = @{
+  id         = 'claude-code-jd-wks'
+  name       = 'Claude Code on JD workstation'
+  clientType = 'claude-code'
+} | ConvertTo-Json
+Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/clients `
+  -Body $body -ContentType 'application/json'
+```
+
+### Grant privileges (safe partial update)
+
+`POST /api/clients/{id}/privileges` replaces the full struct. To avoid clobbering existing flags, read-mutate-post:
+
+```powershell
+$c = Invoke-RestMethod "http://localhost:7300/api/clients/claude-code-jd-wks"
+$c.privileges.canCreateMcpServers = $true
+$c.privileges.canModifyMcpServers = $true
+Invoke-RestMethod -Method POST `
+  -Uri "http://localhost:7300/api/clients/claude-code-jd-wks/privileges" `
+  -Body ($c.privileges | ConvertTo-Json) -ContentType 'application/json'
+```
+
+### Disable and re-enable
+
+```powershell
+# Soft-disable — record preserved, header returns 403
+Invoke-RestMethod -Method POST http://localhost:7300/api/clients/claude-code-jd-wks/disable
+
+# Re-enable
+Invoke-RestMethod -Method POST http://localhost:7300/api/clients/claude-code-jd-wks/enable
+```
+
+### Remove (last resort)
+
+```powershell
+# Record is gone — id falls through to operator-fallback with full privileges
+Invoke-RestMethod -Method DELETE http://localhost:7300/api/clients/claude-code-jd-wks
+```
+
+---
+
+## `lastSeenUtc` and heartbeat
+
+Any request carrying a recognized, enabled `X-MCOS-Client-Id` updates `lastSeenUtc` in memory. The value is flushed to `mcos.config.json` only when the client record is otherwise mutated (privilege change, enable/disable). Idle agents that want to remain on the live roster without making a substantive request should use the heartbeat endpoint:
+
+```powershell
+Invoke-RestMethod -Method POST http://localhost:7300/api/telemetry/heartbeat `
+  -Headers @{ 'X-MCOS-Client-Id' = 'claude-code-jd-wks' }
+```
+
+Response includes `isOperatorFallback: true` if the `id` was not recognized — a useful drift-detection signal after operator changes.
+
+---
+
+## Activity attribution
+
+Every client lifecycle event emits an activity record to the event stream (`GET /api/events` SSE or `GET /api/diagnostics/events`):
+
+| Event kind | Trigger |
+| --- | --- |
+| `lan-client-registered` | Auto-registration on first request, or manual `POST /api/clients` |
+| `lan-client-updated` | Subsequent upsert via `POST /api/clients` |
+| `lan-client-privileges-changed` | `POST /api/clients/{id}/privileges` |
+| `lan-client-enabled` | `POST /api/clients/{id}/enable` |
+| `lan-client-disabled` | `POST /api/clients/{id}/disable` |
+| `lan-client-removed` | `DELETE /api/clients/{id}` |
+
+---
+
+## v0.10.17 `droppedKeys` diagnostic
+
+`POST /api/clients` and `POST /api/clients/{id}/privileges` emit a `droppedKeys` array when the request body contains unknown top-level keys. The update proceeds for known fields — the diagnostic is additive and informational.
 
 ```json
 {
   "succeeded": true,
-  "clientId": "claude-code-jdaley-wks",
-  "isOperatorFallback": false
+  "droppedKeys": ["legacyField", "typoedFlag"]
 }
 ```
 
-`isOperatorFallback: true` warns the agent that its identity wasn't recognized — useful drift detection after operator changes.
-
-> **Performance note.** `touchClient` deliberately skips disk write to avoid hot-path thrash. `lastSeenUtc` survives in memory but is flushed to disk only when the client record is otherwise mutated. A future hardening track may add a periodic flush.
+This catches operator typos and stale config-file fields from older MCOS versions. The `droppedKeys` pattern is also present on `POST /api/pools` and `POST /api/telemetry/heartbeat`.
 
 ---
 
-## 7. Operator workflows
+## Common questions
 
-### Register a new client
+**Q: What is the difference between disabling and removing?**
 
-```bash
-curl -X POST http://127.0.0.1:7300/api/clients \
-  -H "Content-Type: application/json" \
-  -d '{
-    "clientId": "claude-code-jdaley-wks",
-    "displayName": "Claude Code on Jdaley workstation",
-    "clientType": "claude_code",
-    "hostName": "PC-GAMING-R7-58"
-  }'
-```
+| Action | Record | Header behavior | Reversible |
+| --- | --- | --- | --- |
+| Disable | Preserved | HTTP 403 | Yes — `enable` restores it |
+| Remove | Gone | Falls through to operator-fallback (full privileges) | No |
 
-The browser dashboard's **Register LAN Client** quick-action button does the same.
+Disable is almost always the right choice. Remove only when the `id` will never be reused and you need the roster clean.
 
-### Grant privileges
+**Q: Can two agents share a `clientId`?**
 
-```bash
-curl -X POST http://127.0.0.1:7300/api/clients/claude-code-jdaley-wks/privileges \
-  -H "Content-Type: application/json" \
-  -d '{
-    "canCreateMcpServers": true,
-    "canCreateSubAgents": true,
-    "canModifyMcpServers": false
-  }'
-```
+Operationally yes, but both identify as the same actor. The activity stream cannot distinguish them, and disabling the shared `id` disables both. Use one `id` per agent.
 
-Privileges are a **complete replacement** — fields you omit default to `false`. See the [Privileges](Privileges) page for partial-update strategies.
+**Q: What happens if `X-MCOS-Client-Id` is missing?**
 
-### Disable, re-enable, remove
-
-```bash
-# Soft-disable (preferred — preserves audit record)
-curl -X POST http://127.0.0.1:7300/api/clients/claude-code-jdaley-wks/disable
-
-# Re-enable later
-curl -X POST http://127.0.0.1:7300/api/clients/claude-code-jdaley-wks/enable
-
-# Hard-remove (last resort — record is gone, header falls through to operator-fallback)
-curl -X DELETE http://127.0.0.1:7300/api/clients/claude-code-jdaley-wks
-```
+The request runs under operator-fallback context: all privileges granted, no attribution. This is correct for browser dashboard use and `curl` from the MCOS host. From a remote AI agent it means every request is unattributed — ensure agents always send the header when attribution and privilege scoping are required.
 
 ---
 
-## 8. Activity attribution
+## Related pages
 
-Every privileged mutation emits an activity event keyed to the resolving actor.
-
-| Event kind | Trigger |
-| --- | --- |
-| `lan-client-created` | First-time register via `POST /api/clients` |
-| `lan-client-updated` | Subsequent upsert via `POST /api/clients` |
-| `lan-client-disabled` | `POST /api/clients/{id}/disable` |
-| `lan-client-enabled` | `POST /api/clients/{id}/enable` |
-| `lan-client-removed` | `DELETE /api/clients/{id}` |
-| `lan-client-privileges-changed` | `POST /api/clients/{id}/privileges` |
-| `lan-client-autonomous-mode-changed` | `POST /api/clients/{id}/autonomous-mode` |
-| `governance-deferred` | CLU outcome `RequiresOperatorApproval` staged a record |
-| `governance-approved` / `governance-rejected` | Operator decided a deferred record |
-
-Stream them from `GET /api/activity` or the **Activity** destination in the browser dashboard.
-
----
-
-## 9. Worked example: two-client collaboration
-
-Operator on `MCOS-HOST`, two AI agents on remote workstations:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Op as Operator
-    participant MCOS
-    participant Alpha as alpha (Claude Code)
-    participant Bravo as bravo (Codex)
-
-    Op->>MCOS: register alpha + bravo
-    Op->>MCOS: grant alpha canCreateMcpServers + canModifyMcpServers
-    Op->>MCOS: download alpha + bravo bundles
-    Op-)Alpha: ship bundle
-    Op-)Bravo: ship bundle
-
-    Alpha->>MCOS: POST /api/runtime/mcp-servers<br/>X-MCOS-Client-Id: alpha
-    MCOS->>MCOS: privilege ✓ + CLU.allow
-    MCOS-->>Alpha: 200 created
-
-    Bravo->>MCOS: GET /api/client/mcp-servers<br/>X-MCOS-Client-Id: bravo
-    MCOS-->>Bravo: 200 [includes alpha's MCP server]
-
-    Bravo->>MCOS: POST /api/runtime/mcp-servers<br/>(modify alpha's entry)
-    MCOS->>MCOS: privilege ✗ canModifyMcpServers
-    MCOS-->>Bravo: 403 + privilege:canModifyMcpServers
-
-    Op->>MCOS: GET /api/activity?since=0
-    MCOS-->>Op: events [alpha created, bravo denied]
-```
-
-Both clients see the same shared catalog (rule **CLU-S001**). Only alpha can mutate it. Every action is attributed to its actor (rule **CLU-S002**).
-
----
-
-## 10. Common operator questions
-
-**Q. What's the difference between disabling and removing a client?**
-
-| Action | Effect | When to use |
-| --- | --- | --- |
-| **Disable** | Record preserved. Header is rejected with HTTP 403. Re-enable restores. | Default revocation. |
-| **Remove** | Record gone. Header falls through to operator-fallback. | When the agent will never connect again, or when the clientId is being recycled. |
-
-**Q. Can I rename a clientId?**
-
-No. The clientId is the identity. Register a new client with the new id, then disable or remove the old one. Issue a fresh bundle for the new client.
-
-**Q. Can two agents share a clientId?**
-
-Operationally yes — both will identify as the same clientId — but you lose attribution. The activity stream will show all mutations as the shared id, and revoking one agent's access disables both. Use one client per agent.
-
-**Q. Where do bundles live after I download them?**
-
-The bundle is data, not state. Hand it to the agent's host however you want (USB, scp, secret manager, drop it on a known path). MCOS keeps a snapshot accessible via `/api/clients/{id}/config` — you can re-fetch any time.
-
-**Q. What happens if I forget the X-MCOS-Client-Id header?**
-
-You hit MCOS as the operator-fallback context with full privileges. This is fine for the operator browser and curl from the MCOS host. From a remote AI agent it means every request is unattributed — which is dangerous on a hardened deployment. Tighten `bindAddress` and rely on network controls if this matters.
-
----
-
-## See also
-
-- [Privileges](Privileges) — the nine boolean flags
-- [Client Config Bundle](Client-Config-Bundle) — onboarding payload
-- [Governance](Governance) — CLU enforcement of every mutation
-- [Remote Client](Remote-Client) — full onboarding flow for an agent on another machine
-- [API Reference](API-Reference#3-lan-client-identity-phase-3--4) — every route
-- [ADR-001](ADR-001-lan-client-control-plane) — the architectural decision
+[Onboarding](Onboarding) · [Privileges](Privileges) · [Client-Config-Bundle](Client-Config-Bundle) · [Governance](Governance) · [ADR-001-lan-client-control-plane](ADR-001-lan-client-control-plane) · [Telemetry-and-Activity](Telemetry-and-Activity) · [API-Reference](API-Reference) · [Troubleshooting](Troubleshooting)

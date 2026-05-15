@@ -1,332 +1,253 @@
 # Versions
 
-![scheme](https://img.shields.io/badge/scheme-semver-00f6ff?style=flat-square)
-![current](https://img.shields.io/badge/current-v0.6.0-1cf2c1?style=flat-square)
-![released](https://img.shields.io/badge/released-2026--05--01-031018?style=flat-square)
-![strategy](https://img.shields.io/badge/strategy-hand%20authored-5a00e8?style=flat-square)
-![license](https://img.shields.io/badge/license-Proprietary-00aacc?style=flat-square)
+> **Type:** Reference · **Audience:** Operators, release engineers · **Version:** `v0.11.0-alpha.1` · **Updated:** 2026-05-15
 
-> **Semantic versioning, hand-authored entries.**
-> Versions are tracked in [`VERSION.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/VERSION.json) and tagged as GitHub Releases.
-> Strategy: `minor-on-architecture-change`. Releases are gated by the CI workflow pair (`windows-build-test-package.yml` + `release.yml`); see [Release Gate](Release-Gate).
+Version history, channel semantics, MSI ProductVersion mapping, and the single source of truth for the current release. The canonical version is always `VERSION.json` at the repo root. `CMakeLists.txt` reads it at configure time and writes `MasterControlVersion.h`. `Sync-RepositoryVersionBadges.ps1` keeps `README.md`, `vcpkg.json`, and three `.rc` VERSIONINFO files in sync.
+
+**Current version:** `v0.11.0-alpha.1` — Internal Alpha channel. Built from tip `94cad65`. MSI ProductVersion `0.11.0.0` (retail tag; see MSI mapping caveat below). MSI filename: `MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi` (23 MB).
 
 ---
 
-## 1. Current release
+## 1. Channel semantics
 
-| Field | Value |
-| --- | --- |
-| **Version** | `v0.6.0` |
-| **Released** | `2026-05-01` |
-| **Theme** | Gateway-First MCP Realignment (ADR-002 / ADR-003) — PHASE-00..PHASE-11 complete |
-| **Tag** | [`v0.6.0`](https://github.com/flynn33/Master-Control-Orchestration-Server/releases/tag/v0.6.0) |
+| Channel | Tag pattern | MSI ProductVersion | Meaning |
+|---------|-------------|-------------------|---------|
+| Internal Alpha | `v0.X.Y-alpha.N` | See caveat below | Internal testing; not for general deployment |
+| Pre-release Beta | `v0.X.Y-beta.N` | See caveat below | Feature-complete, wider testing |
+| Release Candidate | `v0.X.Y-rc.N` | `0.X.Y.N` | Final validation before retail |
+| Retail | `v0.X.Y` | `0.X.Y.0` | Stable, operator-facing release |
 
-### What v0.6.0 ships
+### MSI ProductVersion mapping
 
-The realignment program in twelve named phases:
+MSI `ProductVersion` uses four parts: `MAJOR.MINOR.PATCH.BUILD`. Windows Installer sorts numerically across all four parts.
+
+| Semver tag | MSI ProductVersion | Script handles? |
+|------------|-------------------|-----------------|
+| `v0.11.0` retail | `0.11.0.0` | Yes — retail → BUILD=0 |
+| `v0.11.0-alpha.1` | `0.11.0.1` | Yes — `alpha.N` → BUILD=N |
+| `v0.11.0-beta.2` | `0.11.0.2` | Yes — `beta.N` → BUILD=N |
+| `v0.11.0-rc.7` | `0.11.0.7` | Yes — `rc.N` → BUILD=N |
+
+The regex anchor in `installer\Build-Msi.ps1` is `^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-(?:alpha\|beta\|rc)\.(?<build>\d+))?$`. Unknown pre-release prefixes (e.g. `-zeta.1`) and malformed inputs (e.g. `-alpha` with no ordinal) throw `"Unsupported package version format for MSI conversion"`.
+
+> **Upgrade ordering trap:** Windows Installer sorts ProductVersion numerically. `v0.11.0-rc.1` maps to `0.11.0.1`, which is **higher** than retail `v0.11.0` (`0.11.0.0`). Installing retail `v0.11.0` over an installed `v0.11.0-rc.1` will be refused. To move from any pre-release to retail cleanly, either uninstall the pre-release first or advance to `v0.11.1+` (ProductVersion `0.11.1.0` — unambiguously newer than all `0.11.0.x`).
+
+---
+
+## 2. Single source of truth: VERSION.json
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart LR
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+
+    VJ["VERSION.json\ncurrent_version\ncurrent_tag\nreleased_at\nhistory[]"]:::core
+
+    VJ -->|cmake configure| VH["MasterControlVersion.h\ngenerated header"]:::pool
+    VJ -->|Sync-RepositoryVersionBadges.ps1| README["README.md badge text"]:::store
+    VJ -->|Sync-RepositoryVersionBadges.ps1| VCPKG["vcpkg.json version-string"]:::store
+    VJ -->|Sync-RepositoryVersionBadges.ps1| RC["3 x .rc VERSIONINFO files"]:::store
+    VJ -->|Package script| MSI["MSI ProductVersion\nvia ConvertTo-MsiProductVersion"]:::pool
+```
+
+**Known limitation — README regex gap:** `Sync-RepositoryVersionBadges.ps1` does not handle multi-line badge blocks. Its regex only matches single-line badge patterns. After each version bump, hand-fix the multi-line badge block in `README.md` to match the new version strings.
+
+### VERSION.json structure
+
+```json
+{
+  "scheme": "semantic-versioning",
+  "strategy": "minor-on-architecture-change",
+  "current_version": "0.11.0-alpha.1",
+  "current_tag": "v0.11.0-alpha.1",
+  "released_at": "2026-05-15",
+  "last_release_commit": "94cad65c8713523038d5c12b61cee3913dc15de7",
+  "history": [
+    {
+      "version": "0.11.0-alpha.1",
+      "tag": "v0.11.0-alpha.1",
+      "released_at": "2026-05-15",
+      "commit": "pending",
+      "summary": "First internal alpha cut of the v0.11.0 line ...",
+      "entries": []
+    },
+    {
+      "version": "0.11.0",
+      "tag": "v0.11.0",
+      "released_at": "2026-05-15",
+      "commit": "94cad65c8713523038d5c12b61cee3913dc15de7",
+      "summary": "PHASE-14 Slice A diagnostics surface",
+      "entries": []
+    }
+  ]
+}
+```
+
+---
+
+## 3. Phase timeline
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 gantt
-    title MCOS Realignment (v0.5.0 → v0.6.0)
-    dateFormat  YYYY-MM-DD
-    axisFormat  %m-%d
+    title MCOS Phase Timeline
+    dateFormat YYYY-MM-DD
+    axisFormat %b %Y
 
     section Foundation
-    PHASE-00 Repo baseline + ADR-002       :done, p0, 2026-04-30, 1d
-    PHASE-01 Provider-era cleanup          :done, p1, after p0, 1d
+    PHASE-00 Repo baseline + ADR-002     :done, p0, 2026-04-01, 1d
+    PHASE-01 Provider-era cleanup        :done, p1, after p0, 1d
 
-    section Gateway plus discovery
-    PHASE-02 IMcpGateway + MCPJungle adapter :done, p2, after p1, 1d
-    PHASE-03 Bonjour LAN discovery         :done, p3, after p2, 1d
+    section Gateway and Discovery
+    PHASE-02 NativeHttpSys gateway       :done, p2, after p1, 2d
+    PHASE-03 Bonjour LAN discovery       :done, p3, after p2, 1d
 
-    section Onboarding plus governance
-    PHASE-04 Onboarding profiles           :done, p4, after p3, 1d
-    PHASE-05 CLU/Forsetti governance bundles :done, p5, after p4, 1d
+    section Onboarding and Governance
+    PHASE-04 Onboarding profiles         :done, p4, after p3, 1d
+    PHASE-05 CLU and Forsetti bundles    :done, p5, after p4, 1d
 
-    section Worker fabric
-    PHASE-06 Managed worker pools          :done, p6, after p5, 1d
-    PHASE-07 Lease routing + autoscaling   :done, p7, after p6, 1d
-    PHASE-08 Real-time telemetry           :done, p8, after p7, 1d
+    section Worker Fabric
+    PHASE-06 Managed worker pools        :done, p6, after p5, 2d
+    PHASE-07 Lease routing + autoscaling :done, p7, after p6, 2d
+    PHASE-08 Real-time telemetry         :done, p8, after p7, 1d
 
-    section UI plus release
-    PHASE-09 Tron dashboard realignment    :done, p9, after p8, 1d
-    PHASE-10 Windows hardening + CI + MSI  :done, p10, after p9, 1d
-    PHASE-11 Native gateway evaluation     :done, p11, after p10, 1d
-```
+    section UI and Release
+    PHASE-09 Tron dashboard realignment  :done, p9, after p8, 2d
+    PHASE-10 Windows hardening + CI + MSI :done, p10, after p9, 2d
+    PHASE-11 Native gateway evaluation   :done, p11, after p10, 1d
 
-### Highlights
+    section Operator Audit
+    PHASE-12 Operator audit items 1-3    :done, p12, 2026-05-01, 5d
+    PHASE-13 Operator audit items 4-7    :done, p13, after p12, 5d
 
-- **`IMcpGateway` + `McpJungleGatewayAdapter`** — the LAN MCP gateway is now a single advertised endpoint. Replaceable adapter; supervised-mock fallback when no binary configured (PHASE-02).
-- **DNS-SD + UDP beacon advertising** — three Bonjour service types (`_mcos._tcp.local`, `_mcos-mcp._tcp.local`, `_mcos-onboarding._tcp.local`) plus the legacy beacon, all carrying the canonical `DiscoveryDocument` (PHASE-03).
-- **Per-client-type onboarding profiles** — `claude-code`, `codex`, `grok`, `chatgpt`, `generic-mcp`. Manual setup is first-class (PHASE-04).
-- **Per-platform governance bundles** — `windows`, `macos`, `ios`. sha256 checksums; Forsetti version + agentic coding version stamped in (PHASE-05).
-- **Managed Endpoint Pools + Worker Supervisor** — 7-state lifecycle, Job Object containment, supervised process trees (PHASE-06).
-- **Lease Router with sticky-session + autoscaling** — four-step selection (sticky → least-loaded → scale-out → fail honestly). No hot-migration of stateful streams (PHASE-07).
-- **Telemetry Aggregator with `-1.0` honest-unavailable sentinel** — events ring (1024 cap), client presence roster, gateway traffic snapshot (PHASE-08).
-- **Tron dashboard realigned to gateway-first** — eleven destinations covering every layer; `formatMetric()` honesty helper enforced by FORBIDDEN-CONTRACT §8.1 (PHASE-09).
-- **Windows release gate closed** — vswhere-driven toolchain, version-stamping before configure, no `workflow_dispatch` bypass on the gating workflows, MSI rebuilt clean (PHASE-10).
-- **MCPJungle locked as the v0.6.x substrate** — native HTTP.sys gateway documented as conditional PHASE-12 with five named operational triggers (PHASE-11 / ADR-003).
-
-### What v0.5.0 ships
-
-```mermaid
-flowchart LR
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0008,stroke:#FF2D55,color:#FFC0CB;
-
-    Removed[REMOVED]:::bad --> R1[ProviderIntegration<br/>+ Codex/Claude/xAI modules]
-    Removed --> R2[Provider* / AutoConnect*<br/>data types]
-    Removed --> R3[/api/providers/* routes/]
-    Removed --> R4[Outbound CLI transports]
-    Removed --> R5[Provider docs + proofs]
-
-    Added[ADDED]:::good --> A1[LanClient + ILanClientAccessService]
-    Added --> A2[Nine-flag privilege model<br/>+ autonomousMode]
-    Added --> A3[schemaVersion-1.0 config bundle]
-    Added --> A4[X-MCOS-Client-Id middleware]
-    Added --> A5[CLU expansion to 15 action kinds]
-    Added --> A6[Operator approval queue]
-    Added --> A7[Browser dashboard pivot]
-    Added --> A8[Forsetti-aligned governance profile]
-```
-
-The full entry list lives in [`VERSION.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/VERSION.json) and [`CHANGELOG.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/CHANGELOG.md).
-
----
-
-## 2. Versioning scheme
-
-| Bump | When | Examples |
-| --- | --- | --- |
-| **Patch** `0.x.y` | Bug fixes, doc updates, metadata | `0.5.0 → 0.5.1` |
-| **Minor** `0.y.0` | New features, new modules, new capabilities | `0.5.0 → 0.6.0` |
-| **Major** `x.0.0` | Breaking changes (route removals, schema breaks) | `0.9.0 → 1.0.0` |
-
-The version is owned by [`VERSION.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/VERSION.json) at the repo root and tagged as a GitHub Release.
-
-```mermaid
-flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-
-    Edit[Edit VERSION.json<br/>+ CHANGELOG.md]:::accent --> Commit[git commit]:::accent
-    Commit --> Tag[git tag v0.x.y]:::accent
-    Tag --> Push[git push --follow-tags]:::accent
-    Push --> Release[Create GitHub Release<br/>(operator, hand-authored)]:::good
-    Release --> Artifacts[Attach MSI + ZIP from<br/>Package-MasterControlOrchestrationServer.ps1]:::good
+    section Diagnostics
+    PHASE-14 Slice A - 5 diag routes     :done, p14a, 2026-05-15, 1d
+    PHASE-14 Slice B - bridge plugin     :active, p14b, after p14a, 7d
+    PHASE-14 Slice C - WinUI panel       :p14c, after p14b, 5d
+    PHASE-14 Slice D - browser tab       :p14d, after p14c, 5d
+    PHASE-14 Slice E - SqliteStore       :p14e, after p14d, 7d
 ```
 
 ---
 
-## 3. Release timeline (notable)
+## 4. PHASE-00 to PHASE-14 crosswalk
 
-| Version | Date | Theme |
-| --- | --- | --- |
-| `v0.5.0` | 2026-04-25 | **LAN Client Control Plane** — ADR-001 nine-phase rebuild |
-| `v0.4.5-rc.5` | 2026-04-24 | Non-security remediation pass (packaging, docs, shared-auth fixes) |
-| `v0.4.5-rc.4` | 2026-04-22 | Earlier remediation candidate |
-| `v0.2.0` | 2026-04-11 | Tron-density UX rework, end-to-end on Windows Server 2022 |
-| `v0.1.x` | 2026-04 (early) | Pre-rebuild dev releases |
-
-```mermaid
-gantt
-    title MCOS release timeline
-    dateFormat YYYY-MM-DD
-    axisFormat %m-%d
-
-    section Pre-rebuild
-    v0.1.x dev          :a1, 2026-04-08, 4d
-    v0.2.0 Tron rework  :a2, 2026-04-11, 1d
-    v0.2.x patches      :a3, 2026-04-12, 7d
-
-    section Remediation
-    v0.4.5-rc.x         :b1, 2026-04-22, 3d
-
-    section LAN Control Plane
-    Phase 1 ADR + inventory :c1, 2026-04-23, 1d
-    Phase 2 remove provider stack :c2, after c1, 1d
-    Phases 3-7 LAN client + CLU   :c3, after c2, 1d
-    Phases 8-9 UI + docs          :c4, after c3, 1d
-    v0.5.0 cut                    :milestone, m1, 2026-04-25, 0d
-```
+| Phase | Description | First version |
+|-------|-------------|---------------|
+| PHASE-00 | Repo baseline; ADR-002 gateway-first realignment declared | v0.1.0 |
+| PHASE-01 | Provider-era embedded-execution cleanup removed | v0.1.x |
+| PHASE-02 | `NativeHttpSysGatewayAdapter` — HTTP.sys native gateway; MCPJungle retired | v0.6.0 |
+| PHASE-03 | Bonjour / DNS-SD LAN discovery; UDP beacon | v0.6.0 |
+| PHASE-04 | Onboarding profiles per client type | v0.6.0 |
+| PHASE-05 | CLU + Forsetti governance bundle distributor | v0.6.0 |
+| PHASE-06 | Managed endpoint pools; worker supervisor; Job Objects | v0.6.0 |
+| PHASE-07 | Lease routing; sticky sessions; autoscaling | v0.6.0 |
+| PHASE-08 | Real-time telemetry aggregator; activity ring | v0.6.0 |
+| PHASE-09 | Tron dashboard realignment; WinUI Shell tile grids | v0.9.x–v0.10.x |
+| PHASE-10 | Windows hardening; CI workflows; MSI packaging | v0.10.x |
+| PHASE-11 | Native gateway evaluation; ADR-003 locked | v0.10.x |
+| PHASE-12 | Operator audit items 1–3: reachability resync, SSE resume, droppedKeys | v0.10.15–v0.10.17 |
+| PHASE-13 | Operator audit items 4–7: env-block, telemetry persistence, log rotation | v0.10.19–v0.10.21 |
+| PHASE-14 Slice A | `/api/diagnostics/*` HTTP surface; 40-row boot self-test | v0.11.0 |
+| PHASE-14 Slices B–E | MCP plugin tools; WinUI panel; browser tab; `SqliteDiagnosticsStore` | v0.11.x |
 
 ---
 
-## 4. v0.5.0 in detail
+## 5. Version history — milestones
 
-### What was removed
-
-- `ProviderIntegrationModule` + Codex / Claude Code / xAI vendor modules
-- `Provider*` and `AutoConnect*` data types and services
-- `/api/providers/*` route family
-- Outbound CLI execution transports (`executeClaudeCodeCli`, `executeCodexCli`, `executeOpenAICompatibleChat`)
-- Provider browser destination + WinUI control
-- Provider wiki pages + proof-of-working artifacts
-
-### What was added
-
-| Surface | Component |
-| --- | --- |
-| Identity | `LanClient`, `ILanClientAccessService`, `LanClientAccessModule` |
-| Privileges | Nine-flag `LanClientPrivileges` + `autonomousMode` |
-| Bundle | `GET /api/clients/{id}/config` schemaVersion 1.0 |
-| Middleware | `X-MCOS-Client-Id` resolver + `AuthenticatedRequestContext` |
-| Governance | Expanded `GovernanceActionKind` (2 → 15), `GovernanceDecisionOutcome`, `IGovernanceApprovalQueueService` |
-| UI | Browser dashboard rewritten (6411 → 933 lines), 6 destinations |
-| Docs | Wiki refresh: LAN-Clients, Privileges, Bundle, Governance, Architecture, API Reference, Remote Client, Home |
-
-### What changed
-
-- `CommandLogicUnitService::enforceAction` rewritten as a switch over the full enum
-- `resources/clu/governance-profile.json` rewritten in Forsetti terms; LanClient is now a first-class role
-- Default Forsetti activation list: 19 → 15 → 16 modules (`LanClientAccessModule` added)
-
----
-
-## 5. Upgrade notes
-
-### v0.4.x → v0.5.0
-
-```mermaid
-flowchart TD
-    classDef warn fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-
-    Old[v0.4.x install] --> Backup[Back up app-configuration.json]:::accent
-    Backup --> Run[MasterControlBootstrapper.exe upgrade<br/>--source v0.5.0 bundle]:::accent
-    Run --> Migrator[First-start migrator strips<br/>Provider* fields from config]:::warn
-    Migrator --> Verify[Verify /api/forsetti/modules<br/>shows 16 entries]:::good
-    Verify --> Register[Register LAN clients fresh<br/>(no auto-migration of Providers)]:::accent
-```
-
-> ⚠️ Provider records do **not** auto-migrate to LAN clients. The model changed shape — providers were vendor-keyed catalog entries; LAN clients are operator-named identities. Re-register your AI agents as LAN clients post-upgrade.
-
-> ⚠️ Auto-Connect flows (`/api/providers/auto-connect`) are **gone**. Replace with the bundle handoff flow described in [Remote Client](Remote-Client).
-
-### v0.5.0 → future
-
-The schema is designed for additive change:
-
-- `schemaVersion` of the bundle stays at `1.0` for the lifetime of the v0.5 line
-- New privilege flags add to `LanClientPrivileges` (default `false`, no migration needed)
-- New governance action kinds add to the enum (existing routes unaffected)
-- New CLU rule ids add to the profile (existing rules continue to fire as written)
-
-Major version bump (`v1.0.0`) reserved for: bearer-token / mTLS hardening track, Windows Server Core support, or a header rename. None are imminent.
+| Version | Date | Theme | Breaking changes |
+|---------|------|-------|-----------------|
+| `v0.11.0-alpha.1` | 2026-05-15 | PHASE-14 Slice A: 5 `/api/diagnostics/*` routes; 40-row boot self-test; NativeHttpSys final | 0 |
+| `v0.10.21` | 2026-05-15 | Supervisor env-block fix; `events.jsonl` persistence for warn+; 50 MB log rotation | 0 |
+| `v0.10.20` | 2026-05-15 | `droppedKeys` parity for 4 remaining POST routes; `/api/runtime/subagent-groups` | 0 |
+| `v0.10.19` | 2026-05-15 | sqlite pool direct-binary path fix; `ListTools` cache refresh unconditional; `status` field override | 0 |
+| `v0.10.18` | 2026-05-15 | npx pool seeds for memory / filesystem / sequential-thinking / chrome-devtools | 0 |
+| `v0.10.17` | 2026-05-15 | `JsonStrictness.h`; `droppedKeys` on 3 POST routes | 0 |
+| `v0.10.16` | 2026-05-15 | SSE `Last-Event-ID` + `?since=` resume on `/api/events` | 0 |
+| `v0.10.15` | 2026-05-15 | `QueryParamParse.h` alias-aware param parsing; `?max=`/`?limit=`/`?count=`/`?n=`/`?top=` | 0 |
+| `v0.10.14` | 2026-05-11 | Grok audit remediation: hardcoded paths removed, test build fix, doc cleanup | `.mcp.json` shape |
+| `v0.10.13` | 2026-05-11 | `GET /api/supervisor/reachability-check`; Verify Endpoints button on Supervisor card | 0 |
+| `v0.10.12` | 2026-05-11 | ChatGPT + Grok control cards; mutual-exclusion AI plugin slots; activity stream local timestamps | 0 |
+| `v0.10.11` | 2026-05-11 | Legacy Runtime Endpoints ListView removed | 0 |
+| `v0.10.10` | 2026-05-11 | MCP + Sub-Agent surfaces scoped to Runtime + Telemetry decks only | 0 |
+| `v0.10.9` | 2026-05-11 | Runtime deck tile-grid visual parity with Telemetry deck | 0 |
+| `v0.10.8` | 2026-05-11 | Supervisor config `mcpEndpoint` fix: LAN IP + correct gateway port | 0 |
+| `v0.10.7` | 2026-05-11 | Telemetry deck tile-grid rewrite to SUB-AGENT GRID footer style | 0 |
+| `v0.10.6` | 2026-05-11 | Telemetry compact density fix; sub-agent duplicate footer hide | 0 |
+| `v0.10.x` | 2026-04–05 | `NativeHttpSysGatewayAdapter`; MCPJungle retired (ADR-003) | MCPJungle removed |
+| `v0.9.91` | 2026-04 | Supervisor Wizard UI shipped | 0 |
+| `v0.9.76` | 2026-04 | Supervisor Agent surface v1 | 0 |
+| `v0.6.0` | 2026-05-01 | Gateway-First MCP Realignment PHASE-00 through PHASE-11 complete | Provider stack removed |
+| `v0.5.0` | 2026-04-25 | LAN Client Control Plane (ADR-001) | Provider routes removed |
+| `v0.2.0` | 2026-04-11 | Tron-density UX rework | 0 |
+| `v0.1.x` | 2026-04 | Pre-rebuild dev releases | — |
 
 ---
 
-## 6. Release artifacts
+## 6. Operator audit items status
 
-Each release produces:
+Eight operator-identified audit items. Items 1–7 closed across v0.10.15–v0.11.0. Item 8 deferred indefinitely.
 
-| Artifact | Where |
-| --- | --- |
-| Tag | `git tag v0.x.y` on `main` |
-| GitHub Release | `https://github.com/flynn33/Master-Control-Orchestration-Server/releases/tag/v0.x.y` |
-| MSI installer | `dist/packages/release/MasterControlOrchestrationServer-<v>-win-x64.msi` |
-| Portable ZIP | `dist/packages/release/MasterControlOrchestrationServer-<v>-win-x64.zip` |
-| `VERSION.json` entry | Root of the repo, hand-authored |
-| `CHANGELOG.md` entry | Root of the repo, hand-authored |
+| # | Item | Status | Closed in |
+|---|------|--------|-----------|
+| 1 | MCP server reachable count drift (26 vs 21) | Closed | v0.11.0 |
+| 2 | SSE resume protocol (`Last-Event-ID`) | Closed | v0.10.16 |
+| 3 | POST body unknown-key diagnostic (`droppedKeys`) | Closed | v0.10.17 |
+| 4 | Query-param alias parsing (`?limit=`, `?count=`, etc.) | Closed | v0.10.15 |
+| 5 | Supervisor env-block honored in `CreateProcessW` | Closed | v0.10.21 |
+| 6 | Telemetry persistence for warn+ events | Closed | v0.10.21 |
+| 7 | Log rotation at 50 MB per component | Closed | v0.10.21 |
+| 8 | LAN-trust app-layer auth | Deferred to retail | — |
 
-```mermaid
-flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-
-    Cut[Cut release] --> JSON[Update VERSION.json]:::accent
-    Cut --> CL[Update CHANGELOG.md]:::accent
-    Cut --> Pkg[Run Package-...ps1]:::accent
-    JSON --> Tag[git tag + push]:::accent
-    CL --> Tag
-    Pkg --> Up[Upload artifacts to release]:::good
-    Tag --> Up
-    Up --> Done[GitHub Release published]:::good
-```
+> Item 8 is intentionally deferred. The current `auth=none, trust=lan` posture is by design for the alpha channel.
 
 ---
 
-## 7. The release-manager agent (retired)
+## 7. Version bump operator runbook
 
-Pre-v0.5.0, every push to `main` triggered a `repository-maintenance-agents.yml` workflow that bumped patch versions, regenerated wiki pages, and pushed back to `main` as `github-actions[bot]`. That agent is **deleted**.
+```powershell
+# 1. Edit VERSION.json — update current_version, current_tag, released_at
+#    Add entry to history[] (commit hash filled after commit)
+notepad VERSION.json
 
-Reasons:
+# 2. Sync badges — touches README.md, vcpkg.json, 3 .rc files
+powershell -NoProfile -ExecutionPolicy Bypass `
+    -File scripts\Sync-RepositoryVersionBadges.ps1
 
-- The AI Contributor Guard (`scripts/github_agents/check_no_ai_contributors.py`) blocks AI-attributed commits — but the release agent ran as `github-actions[bot]`, which is allowlisted. The chain (AI commit → bot bump → bot release) was a documentation-bypass.
-- v0.5.0 ships hand-authored documentation. Letting an agent regenerate the wiki on every push would steamroll the hand authorship.
-- Real release decisions (patch vs minor vs major) require operator judgment that the agent's commit-message-parser couldn't reliably make.
+# 3. Hand-fix README.md multi-line badge block manually
+#    (sync script regex does not handle multi-line badge layout)
 
-The retired agent's source is gone; the AI Contributor Guard remains. See [Automation](Automation) for the current workflow set.
+# 4. Commit
+git add VERSION.json README.md vcpkg.json
+git commit -m "release: cut v0.11.0-alpha.2"
 
----
+# 5. Build artifacts
+powershell -NoProfile -ExecutionPolicy Bypass `
+    -File scripts\Package-MasterControlOrchestrationServer.ps1 `
+    -Preset release `
+    -Version 0.11.0
 
-## 8. Versioning workflow — operator runbook
-
-```bash
-# 1. Decide the bump
-# Read the unreleased CHANGELOG entries; categorize:
-#   bug fixes only            → patch
-#   new features              → minor
-#   breaking changes          → major
-
-# 2. Edit VERSION.json
-# Add a new entry to history[] with:
-#   version, tag, released_at, commit (set after commit), summary, entries[]
-# Update current_version, current_tag, released_at
-
-# 3. Edit CHANGELOG.md
-# Move [Unreleased] entries under the new version heading.
-
-# 4. Commit (no AI attribution)
-git add VERSION.json CHANGELOG.md docs/wiki/Versions.md
-git commit -m "release: cut v0.x.y"
-
-# 5. Tag
-git tag -a v0.x.y -m "v0.x.y"
-
-# 6. Build artifacts
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Package-MasterControlOrchestrationServer.ps1 -Preset release
-
-# 7. Push
+# 6. Tag and push
+git tag -a v0.11.0-alpha.2 -m "v0.11.0-alpha.2"
 git push origin main --follow-tags
-
-# 8. Create the GitHub Release
-gh release create v0.x.y \
-  --title "v0.x.y — <theme>" \
-  --notes-file release-notes-v0.x.y.md \
-  dist/packages/release/MasterControlOrchestrationServer-0.x.y-win-x64.msi \
-  dist/packages/release/MasterControlOrchestrationServer-0.x.y-win-x64.zip
 ```
 
 ---
 
-## 9. Common operator FAQ
+## 8. Versioning scheme
 
-> **Q: Where is the canonical version number?**
-> [`VERSION.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/VERSION.json) at the repo root. The badge in `README.md` and `Home.md` should match.
+| Bump | When | Example |
+|------|------|---------|
+| Patch `0.X.Y` | Bug fixes, metadata, doc updates | `0.11.0 to 0.11.1` |
+| Minor `0.Y.0` | New features, new phases, new route surfaces | `0.10.0 to 0.11.0` |
+| Major `X.0.0` | Breaking changes, route removals, schema breaks | `0.x to 1.0.0` |
 
-> **Q: How do I tell what version is installed?**
-> ```powershell
-> (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MasterControlProgram").DisplayVersion
-> ```
-> Or hit `/api/health` — the response includes `version`.
-
-> **Q: Is there an LTS line?**
-> No. v0.5.0 is the active line; backports are on a case-by-case basis. Hand-authored CHANGELOG entries note when a fix is also applied to an older tag.
-
-> **Q: Can I use older versions with the LAN client control plane?**
-> No. v0.4.x and earlier are provider-era. The schemas and routes are incompatible.
-
-> **Q: Why not `v1.0.0`?**
-> `v1.0.0` is reserved for the hardening track (bearer tokens / mTLS) or a header rename — anything that breaks the trusted-LAN posture documented in ADR-001. Until that lands, `v0.x` signals "additive change against a stable architecture."
+`v1.0.0` is reserved for the retail hardening track (bearer tokens / mTLS) or a breaking header rename. Until that lands, `v0.x` signals additive change against a stable architecture.
 
 ---
 
-## 10. See also
+## Related pages
 
-- [`VERSION.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/VERSION.json) — canonical version history
-- [`CHANGELOG.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/CHANGELOG.md) — hand-authored release notes
-- [Automation](Automation) — current GitHub Actions (no release agent)
-- [Operations](Operations) — packaging and install lifecycle
-- [ADR-001](ADR-001-lan-client-control-plane) — why v0.5.0 looks the way it does
+[Release-Gate](Release-Gate) · [Operations](Operations) · [Maintenance](Maintenance) · [Architecture-Decisions](Architecture-Decisions) · [Configuration](Configuration) · [CHANGELOG](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/CHANGELOG.md)

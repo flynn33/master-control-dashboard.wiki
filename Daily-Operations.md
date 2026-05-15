@@ -1,272 +1,286 @@
 # Daily Operations
 
-The tasks you perform once MCOS is running. Health checks, adding and removing pools, looking at activity, applying configuration changes.
+> **Type:** Runbook · **Audience:** Operators · **Version:** `v0.11.0-alpha.1` · **Time:** 5–15 min per task
 
-For first-time install, see [Quick Start](Quick-Start). For maintenance like updates and uninstall, see [Maintenance](Maintenance).
+Recurring operator tasks once MCOS is running: health checks, client monitoring, activity review, pool management, configuration changes, and diagnostic exports. For first-time install see [Quick-Start](Quick-Start). For upgrades, repair, and uninstall see [Maintenance](Maintenance).
 
----
-
-## Health check
-
-Run after a host reboot, after a config change, or any time something feels off.
-
-### From the dashboard
-Open `http://localhost:7300/` → **Overview**. Five summary cards should render:
-- **MCP Gateway**: state and health
-- **Worker Pools**: count + ready instances + active leases
-- **Connected Clients**: count
-- **Governance Posture**: pass / warn / blocked
-- **Host Telemetry**: CPU / memory / disk
-
-If any card is empty or shows an error, drill into the matching destination.
-
-### From PowerShell
-```powershell
-# Service status
-Get-Service MasterControlOrchestrationServer | Format-Table -AutoSize
-
-# Health endpoint (operator surface)
-Invoke-RestMethod http://localhost:7300/api/health | ConvertTo-Json
-
-# Discovery doc (what's advertised on the LAN)
-Invoke-RestMethod http://localhost:7300/api/discovery | ConvertTo-Json -Depth 6
-
-# Gateway state + health probe (live IMcpGateway::Probe)
-Invoke-RestMethod http://localhost:7300/api/gateway/status | ConvertTo-Json
-Invoke-RestMethod http://localhost:7300/api/gateway/health | ConvertTo-Json
-
-# Bootstrapper preflight (validates payload + service + firewall + registry)
-& "C:\Program Files\Master Control Orchestration Server\MasterControlBootstrapper.exe" preflight --json-output
-```
-
-A green health check means: service `Running`, `/api/health` returns `status=ok`, gateway `state` is `running` or `configured`, preflight reports zero issues.
+The operator runs RDP into the host. The **WinUI shell** (`MasterControlShell.exe`) is the priority surface for any task that can be done from either surface. The **browser dashboard** (`http://127.0.0.1:7300/`) covers the full feature set and is accessible from any LAN machine.
 
 ---
 
-## See what AI clients are connected
+## Is the host healthy? — decision flowchart
 
-The presence roster is heartbeat-driven. Clients that POST to `/api/telemetry/heartbeat` show up here.
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart TD
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
 
-### From the dashboard
-Dashboard → **Clients**. Each row is one client with:
-- `clientId`, `clientType`, IP
-- Self-reported CPU%, memory%, GPU%, GPU MB
-- Bytes sent/received per second
-- Last seen timestamp
+    Start["Start of shift"]:::core
+    SvcCheck["1. Service running?\nGet-Service MasterControlProgram"]:::core
+    HealthAPI["2. GET /api/health/summary\nstatus=ok?"]:::core
+    SelfTest["3. GET /api/diagnostics/self-test\npassed=40 failed=0?"]:::core
+    Pools["4. Check pools\ndarkOrQuarantined=0?"]:::pool
+    Activity["5. Scan activity ring\nany warn+ events?"]:::pool
+    Done["Host healthy\nShift start complete"]:::pool
 
-Cells reading `unavailable` mean the client never reported that metric. Honest by design — never collapsed to `0%`.
+    FixSvc["Start-Service MasterControlProgram\nSee Troubleshooting"]:::bad
+    Logs["Review supervisor and runtime events.jsonl\nSee Troubleshooting"]:::bad
+    DiagFail["GET /api/diagnostics/events?severity=error\nSee Troubleshooting"]:::gov
+    PoolFix["Drain and restart affected pool\nSee Pool operations below"]:::bad
+    Triage["Triage via Troubleshooting page"]:::gov
 
-### From PowerShell
-```powershell
-Invoke-RestMethod http://localhost:7300/api/telemetry/clients | Format-Table clientId, clientType, ipAddress, lastSeenUtc -AutoSize
+    Start --> SvcCheck
+    SvcCheck -->|Running| HealthAPI
+    SvcCheck -->|Stopped| FixSvc
+
+    HealthAPI -->|ok| SelfTest
+    HealthAPI -->|degraded| Logs
+
+    SelfTest -->|all pass| Pools
+    SelfTest -->|failures| DiagFail
+
+    Pools -->|clean| Activity
+    Pools -->|quarantined| PoolFix
+
+    Activity -->|clean| Done
+    Activity -->|issues| Triage
 ```
-
-If a client you expect is missing, see [Troubleshooting](Troubleshooting) §LAN discovery — the host probably can't reach MCOS.
 
 ---
 
-## See what just happened (Activity stream)
+## 1. Health check
 
-Two parallel rings:
-
-### Telemetry events ring
-PHASE-08 events. 1024-entry capped ring. Categories: `system` / `gateway` / `worker` / `client` / `discovery` / `governance` × severities: `info` / `warning` / `error` / `critical`.
+Run after every host reboot, config change, or when something feels wrong.
 
 ```powershell
-Invoke-RestMethod 'http://localhost:7300/api/telemetry/events?max=50' | ConvertTo-Json -Depth 6
+$base = "http://127.0.0.1:7300"
+
+# Basic health
+Invoke-RestMethod "$base/api/health"
+# expect: { status: "ok", version: "0.11.0-alpha.1" }
+
+# Summary: pools + gateway state
+Invoke-RestMethod "$base/api/health/summary" | ConvertTo-Json -Depth 3
+# expect: darkOrQuarantined: 0, gateway.state: "running", gateway.health: "healthy"
+
+# Boot self-test: 40 rows, all pass
+Invoke-RestMethod "$base/api/diagnostics/self-test" | Select-Object passed, failed
+# expect: passed=40, failed=0
 ```
 
-Dashboard surface: **Activity** destination → top card.
-
-### Legacy admin activity ring
-ADR-001 ring. Operator-surface events (client registration, governance decisions, exports).
-
-```powershell
-Invoke-RestMethod http://localhost:7300/api/activity | ConvertTo-Json -Depth 6
-```
-
-Dashboard surface: **Activity** destination → bottom card.
+From the browser: open `http://127.0.0.1:7300/` and check the five Overview cards — MCP Gateway, Worker Pools, Connected Clients, Governance Posture, Host Telemetry. A red card points at the problem.
 
 ---
 
-## Add a managed MCP server pool
+## 2. Which surface for which task
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart LR
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+
+    Op["Operator task"]:::core
+
+    Op --> Shell["WinUI Shell\nMasterControlShell.exe\nPriority surface for RDP sessions"]:::core
+    Op --> Browser["Browser Dashboard\nhttp://127.0.0.1:7300/\nFull feature set, LAN-accessible"]:::pool
+    Op --> PS["PowerShell\nScripted ops, log tailing\nBulk changes, service restart"]:::gov
+
+    Shell --> RDP["Requires RDP into host\nFirewall config\nSettings changes\nQuick status"]:::core
+    Browser --> LAN["Accessible from any LAN machine\nPool management\nClient roster\nGovernance approvals\nDiagnostics export"]:::pool
+    PS --> Elev["Requires elevated PowerShell on host\nService stop/start\nLog inspection\nConfig mutations"]:::gov
+```
+
+WinUI shell takes priority for any feature available in both surfaces — the shell renders faster and does not require a browser on the RDP session.
+
+---
+
+## 3. Check connected clients
+
+Clients appear in the presence roster only after they POST to `/api/telemetry/heartbeat`.
 
 ```powershell
-$body = @{
-  poolId        = 'mcos-shell-tools'
-  kind          = 'mcp-server'
-  logicalMcpUrl = 'http://localhost:18443/mcp/shell'
-  template      = @{
-    transport       = 'streamable_http'
-    executablePath  = 'C:\Program Files\...\my-mcp-shell.exe'
-    arguments       = @()
-    environment     = @{}
-    workingDirectory = ''
-  }
-  scalePolicy   = @{
-    minInstances              = 0
-    maxInstances              = 4
-    maxActiveLeasesPerInstance = 8
-  }
-  drainPolicy   = @{
-    gracefulSeconds         = 30
-    forceTerminateOnTimeout = $true
-  }
-  healthProbe   = @{
-    path            = '/health'
-    intervalSeconds = 10
-    timeoutMs       = 1500
-  }
-} | ConvertTo-Json -Depth 6
+# Client roster
+Invoke-RestMethod 'http://127.0.0.1:7300/api/clients' | ConvertTo-Json -Depth 3
+
+# Recent heartbeats via telemetry ring
+Invoke-RestMethod 'http://127.0.0.1:7300/api/telemetry/events?max=20' |
+    ConvertTo-Json -Depth 3
+```
+
+From the browser: Dashboard → **Clients** destination. Columns: clientId, clientType, IP, CPU%, memory%, GPU%, last seen. Cells showing `unavailable` mean the client did not report that metric — honest by design, never collapsed to `0%`.
+
+---
+
+## 4. View live activity stream
+
+The activity ring holds the last **512 events** with monotonically increasing IDs. Resume with `Last-Event-ID` or `?since=` after a disconnect.
+
+```powershell
+# Snapshot — last 50 events
+Invoke-RestMethod 'http://127.0.0.1:7300/api/telemetry/events?max=50' |
+    ConvertTo-Json -Depth 3
+
+# Warn+ events via diagnostics surface
+Invoke-RestMethod 'http://127.0.0.1:7300/api/diagnostics/events?severity=warn&max=30' |
+    ConvertTo-Json -Depth 3
+
+# Live SSE tail (requires curl; PowerShell cannot natively stream SSE)
+curl -N http://127.0.0.1:7300/api/events
+
+# Tail the persisted warn+ log file directly
+Get-Content "$env:PUBLIC\Documents\Master Control Orchestration Server\logs\runtime\events.jsonl" `
+    -Tail 50 -Wait
+```
+
+---
+
+## 5. Check pool status
+
+MCOS runs **32 pools** (25 MCP + 7 sub-agents) with **126 tools**. Sub-agents: architect, forge, nexus, recon, scribe, sentinel, watchtower.
+
+```powershell
+# All pools — overview
+Invoke-RestMethod 'http://127.0.0.1:7300/api/pools' |
+    Select-Object -ExpandProperty pools |
+    Select-Object poolId, kind, instanceCount, state |
+    Format-Table -AutoSize
+
+# Health summary (quick dark/quarantined count)
+Invoke-RestMethod 'http://127.0.0.1:7300/api/health/summary' |
+    Select-Object -ExpandProperty pools
+# expect: { total: 32, darkOrQuarantined: 0 }
+
+# Sub-agent groups
+Invoke-RestMethod 'http://127.0.0.1:7300/api/runtime/subagent-groups' | ConvertTo-Json -Depth 3
+```
+
+---
+
+## 6. Recent errors — daily review command
+
+A one-liner to pull the last 24 h worth of error events from the diagnostics surface:
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:7300/api/diagnostics/events?severity=error&max=50' |
+    ConvertTo-Json -Depth 4
+```
+
+If the count is non-zero, look at each event's `component` and `event` slug to identify the source. Cross-reference with the pool status or the supervisor log.
+
+---
+
+## 7. Drain a pool for maintenance
+
+Draining stops new leases from routing to the pool. Existing leases complete on their bound instance. Once all leases drain, instances transition to `Stopped`.
+
+```powershell
+# Drain
+Invoke-RestMethod -Method POST 'http://127.0.0.1:7300/api/pools/nexus/drain'
+
+# Monitor until drained
+do {
+    $pool = Invoke-RestMethod 'http://127.0.0.1:7300/api/pools/nexus'
+    Write-Host "State: $($pool.state), Instances: $($pool.instanceCount)"
+    Start-Sleep -Seconds 3
+} while ($pool.state -ne 'Stopped')
+```
+
+From the browser: Dashboard → **Pools** → click **Drain** on the pool card.
+
+> Hot-migration of stateful sessions is not supported. Sticky-session leases complete on their original worker instance before it stops.
+
+---
+
+## 8. Scale a pool
+
+```powershell
+# Scale to minInstances immediately
+Invoke-RestMethod -Method POST 'http://127.0.0.1:7300/api/pools/nexus/scale'
+```
+
+The supervisor spawns instances under Win32 Job Objects. Each instance transitions `Configured → Starting → Ready` (or `Failed`). The pool card reflects state in real time.
+
+---
+
+## 9. Restart the service safely
+
+```powershell
+# Graceful restart
+Stop-Service MasterControlProgram
+Start-Service MasterControlProgram
+
+# Verify it came up
+Invoke-RestMethod 'http://127.0.0.1:7300/api/health'
+# expect: { status: "ok" }
+
+# Self-test after restart
+Invoke-RestMethod 'http://127.0.0.1:7300/api/diagnostics/self-test' |
+    Select-Object passed, failed
+# expect: passed=40, failed=0
+```
+
+The service name is `MasterControlProgram` — this name is preserved across all upgrades.
+
+---
+
+## 10. Restart the WinUI shell
+
+```powershell
+# Stop the shell (not a Windows service)
+Get-Process MasterControlShell -ErrorAction SilentlyContinue | Stop-Process -Force
+
+# Relaunch
+Start-Process 'C:\Program Files\Master Control Orchestration Server\MasterControlShell.exe'
+```
+
+Or use `scripts\Deploy-LocalLive.ps1 -RelaunchShell` which handles stop and restart in the correct order and waits for the service API to respond.
+
+---
+
+## 11. Apply a configuration change
+
+```powershell
+# POST /api/config is a full-document replace.
+# Always GET first, mutate, then POST the complete document back.
+# Omitting any top-level key wipes it.
+
+$config = Invoke-RestMethod 'http://127.0.0.1:7300/api/config'
+
+# Example: change instance display name
+$config.activeProfile.instanceName = "MCOS-Prod-01"
 
 Invoke-RestMethod -Method POST `
-  -Uri http://localhost:7300/api/pools `
-  -ContentType 'application/json' `
-  -Body $body
+    -Uri 'http://127.0.0.1:7300/api/config' `
+    -ContentType 'application/json' `
+    -Body ($config | ConvertTo-Json -Depth 10)
 ```
 
-`POST /api/pools` is upsert — running it again with the same `poolId` updates the definition.
-
-After registering: dashboard → **Pools** → confirm the new pool card appears with `instanceCount: 0` and `at saturation: no`.
-
-### Force scale to minInstances
-```powershell
-Invoke-RestMethod -Method POST http://localhost:7300/api/pools/mcos-shell-tools/scale
-```
-Or click **Scale to min** on the pool card.
-
-The supervisor spawns instances under Job Objects. Each instance transitions `Configured → Starting → Ready` (or `Failed`). Dashboard reflects state in the per-pool card.
-
-For full pool semantics see [Worker Pools](Worker-Pools).
+Some changes hot-apply without a restart (instance name, beacon settings). Others (port changes) require a restart. See [Configuration](Configuration) for the full field reference.
 
 ---
 
-## Drain a pool for maintenance
+## 12. Export a diagnostic report
 
 ```powershell
-Invoke-RestMethod -Method POST http://localhost:7300/api/pools/mcos-shell-tools/drain
+# Markdown report — each severity section capped at 50 events
+Invoke-RestMethod 'http://127.0.0.1:7300/api/diagnostics/export?format=markdown' |
+    Out-File "diagnostics-$(Get-Date -Format yyyyMMdd-HHmm).md"
+
+# JSON export for scripted analysis
+Invoke-RestMethod 'http://127.0.0.1:7300/api/diagnostics/export?format=json' |
+    ConvertTo-Json -Depth 6 |
+    Out-File "diagnostics-$(Get-Date -Format yyyyMMdd-HHmm).json"
 ```
-Or click **Drain** on the pool card.
 
-What happens:
-- Every instance transitions to `Draining`.
-- Existing sticky leases continue routing to their bound instance.
-- New stateless leases route to non-draining Ready instances elsewhere.
-- As leases drain to zero, instances transition to `Stopped`.
-
-Hot-migration is forbidden — stateful sessions complete on their original instance. ADR-002 §8 / FORBIDDEN-CONTRACT §2.4.
+> **Alpha caveat:** The diagnostics store is in-memory in `v0.11.0-alpha.1`. A service restart clears the history. `SqliteDiagnosticsStore` persistence lands in PHASE-14 Slice E (v0.11.x).
 
 ---
 
-## Remove a pool
+## Related pages
 
-```powershell
-Invoke-RestMethod -Method POST http://localhost:7300/api/pools/mcos-shell-tools/remove
-```
-
-Removing a pool also removes the persisted definition from `mcos.json`. Existing in-flight leases on running instances complete first; the supervisor reaps the workers under Job Object closure.
-
----
-
-## See active leases
-
-```powershell
-# All pools, all leases
-Invoke-RestMethod http://localhost:7300/api/pools | ConvertFrom-Json | ForEach-Object {
-    $poolId = $_.poolId
-    $leases = Invoke-RestMethod "http://localhost:7300/api/pools/$poolId/leases"
-    [pscustomobject]@{ Pool = $poolId; ActiveLeases = $leases.Count }
-} | Format-Table -AutoSize
-
-# Saturation snapshot for one pool
-Invoke-RestMethod http://localhost:7300/api/pools/mcos-shell-tools/saturation | ConvertTo-Json
-```
-
-Dashboard surface: **Pools** destination → expand the **N active leases** disclosure on each card.
-
----
-
-## Approve / reject a pending governance action
-
-When a governed action would be high-impact, CLU defers it instead of executing immediately. The pending list shows up under Governance.
-
-### From the dashboard
-Dashboard → **Governance** → "Pending approvals" card. Each row has Approve / Reject.
-
-### From PowerShell
-```powershell
-# List pending
-Invoke-RestMethod http://localhost:7300/api/clu/approvals |
-  Where-Object { $_.status -eq 'pending' } |
-  Format-Table id, action, actor, createdAtUtc -AutoSize
-
-# Approve
-Invoke-RestMethod -Method POST http://localhost:7300/api/clu/approvals/<id>/approve
-
-# Reject (with reason)
-$body = @{ reason = 'Out of policy this quarter' } | ConvertTo-Json
-Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/clu/approvals/<id>/reject `
-  -Body $body -ContentType 'application/json'
-```
-
-See [Governance](Governance) for the full operator approval queue + decision policy.
-
----
-
-## Hand a client a governance bundle
-
-```powershell
-# Three platforms supported
-foreach ($p in 'windows','macos','ios') {
-    $bundle = Invoke-RestMethod "http://localhost:7300/api/governance/bundles/$p"
-    $bundle | ConvertTo-Json -Depth 6 |
-        Out-File "$env:USERPROFILE\Desktop\mcos-governance-$p.json" -Encoding utf8
-    Write-Host "Saved $p bundle (sha256=$($bundle.checksum))"
-}
-```
-
-Dashboard surface: **Governance** → "Governance bundles" card has tabs and a download link per platform. See [CLU Governance](CLU-Governance).
-
----
-
-## Apply a configuration change
-
-If the field is on the WinUI Settings panel, edit there and click Apply Host Settings. Otherwise:
-
-```powershell
-# Edit
-notepad "$env:ProgramData\Master Control Orchestration Server\mcos.json"
-
-# Restart so the runtime re-reads
-Restart-Service MasterControlOrchestrationServer
-```
-
-Some changes (instance name, browser port, beacon port, beacon enabled, resource policy) hot-apply via `POST /api/config`. See [Configuration](Configuration) for the field-by-field reference.
-
----
-
-## Watch logs in real time
-
-Logs land under `%ProgramData%\Master Control Orchestration Server\runtime\`.
-
-```powershell
-$log = "$env:ProgramData\Master Control Orchestration Server\runtime\events.jsonl"
-Get-Content $log -Wait -Tail 50
-
-# Or filter by category
-Get-Content $log -Wait -Tail 0 | Where-Object { $_ -match '"category":"gateway"' }
-```
-
-Dashboard equivalent: **Activity** destination polls every 5 seconds.
-
----
-
-## Cross-references
-
-- **First-time install** → [Quick Start](Quick-Start)
-- **Field-by-field config** → [Configuration](Configuration)
-- **Pool model in detail** → [Worker Pools](Worker-Pools)
-- **Telemetry surface** → [Telemetry and Activity](Telemetry-and-Activity)
-- **Governance roles** → [CLU Governance](CLU-Governance) (bundles) + [Governance](Governance) (approvals)
-- **Updates and uninstall** → [Maintenance](Maintenance)
-- **What to do when something breaks** → [Troubleshooting](Troubleshooting)
+[Quick-Start](Quick-Start) · [Configuration](Configuration) · [Worker-Pools](Worker-Pools) · [Telemetry-and-Activity](Telemetry-and-Activity) · [Troubleshooting](Troubleshooting) · [Maintenance](Maintenance) · [API-Reference](API-Reference) · [Dashboard](Dashboard)

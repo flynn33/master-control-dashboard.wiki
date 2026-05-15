@@ -1,360 +1,282 @@
 # Telemetry and Activity
 
-![phase](https://img.shields.io/badge/landed-PHASE--08-00aacc?style=flat-square)
-![ring](https://img.shields.io/badge/event%20ring-1024-00f6ff?style=flat-square)
-![sentinel](https://img.shields.io/badge/-1.0%3D%22unavailable%22-1cf2c1?style=flat-square)
-![surfaces](https://img.shields.io/badge/surfaces-events%20%2B%20clients%20%2B%20gateway-5a00e8?style=flat-square)
+> **Type:** Reference · **Audience:** Operators, diagnostics engineers · **Version:** `v0.11.0-alpha.1` · **Updated:** 2026-05-15
 
-The telemetry layer separates four concerns: a 1024-entry **events ring**, a **client presence roster** keyed by `clientId`, a monotonic **gateway traffic snapshot**, and a **heartbeat ingest** route. The honest-telemetry rule (ADR-002 §9) is enforced at the type level via the `-1.0` "unavailable" sentinel and at the render layer via `formatMetric()`.
+MCOS captures runtime events through a layered telemetry system. Events originate in internal components, flow through the `TelemetryAggregator`, branch to an in-memory activity ring for live streaming, to disk files for persistence, and to the PHASE-14 diagnostics HTTP surface introduced in `v0.11.0`. This page covers what is captured, where it lands, how to read it, and the honesty contracts that govern metric rendering.
 
 ---
 
-## How to read recent activity
-
-```powershell
-# Last 50 telemetry events
-Invoke-RestMethod 'http://localhost:7300/api/telemetry/events?max=50' |
-  ConvertTo-Json -Depth 6
-
-# Filter to errors only
-Invoke-RestMethod 'http://localhost:7300/api/telemetry/events?max=200' |
-  Where-Object { $_.severity -in 'error','critical' } |
-  Format-Table timestamp, category, message -AutoSize
-
-# Stream from the file directly
-Get-Content "$env:ProgramData\Master Control Orchestration Server\runtime\events.jsonl" -Tail 50 -Wait
-```
-
-Dashboard surface: **Activity** destination, top card. Refreshes every 5 seconds.
-
-The ring is capped at 1024 entries. Older events fall off the front. If you need long-term retention, copy `events.jsonl` periodically.
-
----
-
-## How to see who's connected
-
-```powershell
-# Live presence roster
-Invoke-RestMethod http://localhost:7300/api/telemetry/clients |
-  Format-Table clientId, clientType, ipAddress, lastSeenUtc -AutoSize
-```
-
-Dashboard surface: **Clients** destination.
-
-A client only shows up if it POSTed to `/api/telemetry/heartbeat`. Clients that don't speak the heartbeat protocol are invisible to this surface — that's by design, not a bug. To check whether a non-heartbeating client is reaching the gateway, watch the gateway traffic counters instead.
-
----
-
-## How to read gateway traffic
-
-```powershell
-Invoke-RestMethod http://localhost:7300/api/telemetry/gateway | ConvertTo-Json
-```
-
-Returns the live `GatewayTrafficSnapshot` — monotonic counters since service start, plus the live `gatewayState` and `gatewayHealth` (refreshed by an `IMcpGateway::Probe()` on each request).
-
-```powershell
-# Compute deltas over a 10-second window
-$a = Invoke-RestMethod http://localhost:7300/api/telemetry/gateway
-Start-Sleep -Seconds 10
-$b = Invoke-RestMethod http://localhost:7300/api/telemetry/gateway
-[pscustomobject]@{
-  RequestsPerSecond = ($b.requestCount - $a.requestCount) / 10.0
-  ErrorsPerSecond   = ($b.errorCount   - $a.errorCount)   / 10.0
-  BytesInPerSec     = ($b.bytesIn      - $a.bytesIn)      / 10.0
-  BytesOutPerSec    = ($b.bytesOut     - $a.bytesOut)     / 10.0
-}
-```
-
----
-
-## How to send a test heartbeat
-
-Useful for verifying the heartbeat ingest path before configuring a real client.
-
-```powershell
-$body = @{
-  clientId   = 'test-client-1'
-  clientType = 'generic-mcp'
-  version    = 'manual-test'
-  ipAddress  = '127.0.0.1'
-  sentAtUtc  = (Get-Date).ToUniversalTime().ToString('o')
-  cpuPercent     = -1.0      # unavailable, honest
-  memoryPercent  = -1.0
-  gpuPercent     = -1.0
-  gpuMemoryMb    = -1.0
-  bytesSentPerSecond     = 0
-  bytesReceivedPerSecond = 0
-  sessionContext = @{ note = 'manual heartbeat for testing' }
-} | ConvertTo-Json -Depth 6
-
-Invoke-RestMethod -Method POST `
-  -Uri http://localhost:7300/api/telemetry/heartbeat `
-  -ContentType 'application/json' `
-  -Body $body
-
-# Confirm presence
-Invoke-RestMethod http://localhost:7300/api/telemetry/clients |
-  Where-Object clientId -eq 'test-client-1' | Format-List
-```
-
-Send `-1.0` for any metric you don't have — that's the honest-unavailable sentinel. The dashboard renders it as `unavailable`.
-
----
-
-## How to read what "unavailable" means in the UI
-
-Dashboard cells reading `unavailable` mean the data source did not report that metric. Specifically:
-- A client did not include the metric in its heartbeat
-- A worker probe never ran or failed
-- Host-side telemetry: PDH-direct `0%` is genuine "idle" (HostTelemetrySnapshot is exempt)
-
-**Never trust** any UI that displays self-reported metrics as `0%` without context — that conflates "idle" with "unreported." The MCOS dashboard's `formatMetric()` helper is the single render path for `ClientHeartbeat` / `WorkerTelemetry` data and enforces this rule.
-
----
-
-## Reference
-
-### 1. The aggregator
+## Telemetry event flow
 
 ```mermaid
-classDiagram
-    class ITelemetryAggregator {
-        <<interface>>
-        +recordEvent(TelemetryEvent)
-        +recentEvents(maxEvents) vector~TelemetryEvent~
-        +recordHeartbeat(ClientHeartbeat)
-        +clientRoster() vector~ClientPresence~
-        +gatewayTraffic() GatewayTrafficSnapshot
-        +incrementGatewayRequest(bytesIn, bytesOut, isError)
-    }
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart TD
+    classDef src fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
 
-    class TelemetryAggregator {
-        -events_ vector~TelemetryEvent~
-        -clients_ map~clientId, ClientPresence~
-        -gatewayTraffic_ GatewayTrafficSnapshot
-        -kMaxEvents_=1024
-        +setGatewayTrafficContext(...)
-    }
+    SUP["Worker Supervisor\npool spawn / crash / restart"]:::src
+    LR["Lease Router\nlease acquired / released"]:::src
+    GW["MCP Gateway\nrequest routed / 503 saturated"]:::src
+    BOOT["Boot self-test\n40 rows at startup"]:::src
+    SUB["Sub-agents\nheartbeat / lifecycle"]:::src
 
-    class TelemetryEvent {
-        +string eventId
-        +string timestamp
-        +TelemetryCategory category
-        +TelemetrySeverity severity
-        +string source
-        +string message
-        +nlohmann::json extra
-    }
+    AGG["TelemetryAggregator\nrecordEvent()"]:::core
 
-    class ClientHeartbeat {
-        +string clientId
-        +string clientType
-        +string version
-        +string ipAddress
-        +string sentAtUtc
-        +double cpuPercent = -1.0
-        +double memoryPercent = -1.0
-        +double gpuPercent = -1.0
-        +double gpuMemoryMb = -1.0
-        +uint64_t bytesSentPerSecond = 0
-        +uint64_t bytesReceivedPerSecond = 0
-        +nlohmann::json sessionContext
-    }
+    SUP --> AGG
+    LR --> AGG
+    GW --> AGG
+    BOOT --> AGG
+    SUB --> AGG
 
-    class ClientPresence {
-        +string clientId
-        +string clientType
-        +string ipAddress
-        +string firstSeenUtc
-        +string lastSeenUtc
-        +int connectionCount
-        +int requestCount
-        +ClientHeartbeat lastHeartbeat
-    }
+    AGG --> RING["Activity Ring\nin-memory 512 events\nmonotonically increasing IDs"]:::store
+    AGG --> SevGate{"severity\n>= warn?"}:::core
+    SevGate -->|yes| EJSONL["runtime\\events.jsonl\nwarn + error + critical\n50 MB rotation v0.10.21"]:::store
+    SevGate -->|no| InfoDrop["info: ring only\nnot persisted to disk"]:::pool
+    AGG --> TJSONL["runtime\\telemetry.jsonl\ndashboard sampler stream\n50 MB rotation v0.10.21"]:::store
+    AGG --> DIAGAGG["DiagnosticsAggregator\nwalks all per-component jsonl\nPHASE-14 Slice A v0.11.0"]:::gov
 
-    class GatewayTrafficSnapshot {
-        +string gatewayType
-        +string gatewayState
-        +string gatewayHealth
-        +string mcpUrl
-        +uint64_t requestCount
-        +uint64_t errorCount
-        +uint64_t bytesIn
-        +uint64_t bytesOut
-        +string lastObservedAtUtc
-    }
-
-    ITelemetryAggregator <|.. TelemetryAggregator
-    TelemetryAggregator *-- "1024" TelemetryEvent
-    TelemetryAggregator *-- "*" ClientPresence
-    TelemetryAggregator *-- GatewayTrafficSnapshot
-    ClientPresence *-- ClientHeartbeat
+    RING --> SSE["/api/events SSE\nLast-Event-ID resume v0.10.16"]:::pool
+    RING --> TELAPI["/api/telemetry/events\nalias-aware ?max= v0.10.15"]:::pool
+    DIAGAGG --> DIAGHTTP["/api/diagnostics/*\nevents / summary / self-test / export"]:::gov
 ```
-
-`ITelemetryAggregator` lives in [`include/MasterControl/MasterControlContracts.h`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/include/MasterControl/MasterControlContracts.h). All types live in [`include/MasterControl/MasterControlModels.h`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/include/MasterControl/MasterControlModels.h).
 
 ---
 
-## 2. The honest-unavailable rule
+## Event shape
 
-`-1.0` means "the metric was not reported." Never `0.0`. Never silently dropped. ADR-002 §9.
-
-```mermaid
-flowchart TB
-    classDef ok fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef warn fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
-    classDef bad fill:#1a0a0a,stroke:#ff7a90,color:#ffd2d8;
-
-    subgraph CH[ClientHeartbeat fields]
-        cpu[cpuPercent = -1.0]:::warn
-        mem[memoryPercent = -1.0]:::warn
-        gpu[gpuPercent = -1.0]:::warn
-        gpuMb[gpuMemoryMb = -1.0]:::warn
-    end
-
-    subgraph WT[WorkerTelemetry fields]
-        wcpu[cpuPercent = -1.0]:::warn
-        wmem[memoryMbytes = -1.0]:::warn
-    end
-
-    subgraph HT[HostTelemetrySnapshot fields, exempt]
-        hcpu[cpuPercent = 0.0]:::ok
-        hmem[memoryPercent = 0.0]:::ok
-        hdisk[diskPercent = 0.0]:::ok
-    end
-
-    cpu -->|"client never reported"| Render1[unavailable]:::ok
-    cpu -->|"client reports 0.0"| Render2[0% idle]:::ok
-    cpu -->|"client reports 73.4"| Render3[73%]:::ok
-
-    Bad[Direct toFixed at heartbeat sites]:::bad
-    Bad -.->|"forbidden"| FC[FORBIDDEN-CONTRACT 4.3 + 8.1]:::bad
-```
-
-`HostTelemetrySnapshot` is exempt because PDH measures the host directly — `0%` there really is "idle." On the AI-client surface and worker side, the runtime cannot tell "idle" from "unreported" without a sentinel.
-
-`testClientHeartbeatHonestDefaultsAreUnavailable` pins the defaults at the type level. FORBIDDEN-CONTRACT §4.3 forbids drift to `0.0` defaults. FORBIDDEN-CONTRACT §8.1 forbids the dashboard rendering heartbeat metrics without `formatMetric()`.
-
----
-
-## 3. The events ring
-
-A bounded vector inside the aggregator capped at **1024 entries**. Older events fall off the front when the cap is reached. The cap is enforced once per `recordEvent()` call.
-
-`TelemetryCategory` × `TelemetrySeverity` together drive consumer filtering:
-
-```mermaid
-flowchart LR
-    classDef cat fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef sev fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-
-    subgraph Categories[TelemetryCategory]
-        Sys[System]:::cat
-        Gw[Gateway]:::cat
-        Wk[Worker]:::cat
-        Cl[Client]:::cat
-        Disc[Discovery]:::cat
-        Gov[Governance]:::cat
-    end
-
-    subgraph Severities[TelemetrySeverity]
-        Info[Info]:::sev
-        Warn[Warning]:::sev
-        Err[Error]:::sev
-        Crit[Critical]:::sev
-    end
-```
-
-A boot event of `category=System, severity=Info` is recorded at runtime construction so the ring is populated from second one — there is no "empty until something happens" gap that would fail the dashboard's "did the runtime start?" question.
-
----
-
-## 4. The client presence roster
-
-`recordHeartbeat()` is the only client-metric write site. FORBIDDEN-CONTRACT §4.5 enforces. The roster is keyed by `clientId`; subsequent heartbeats from the same client update the existing presence record (not append).
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Client as AI client
-    participant Heartbeat as POST /api/telemetry/heartbeat
-    participant Agg as TelemetryAggregator
-
-    Client->>Heartbeat: ClientHeartbeat JSON
-    Heartbeat->>Agg: recordHeartbeat(payload)
-
-    alt clientId never seen before
-        Agg->>Agg: insert ClientPresence<br/>firstSeenUtc = now<br/>connectionCount = 1
-    else clientId already in roster
-        Agg->>Agg: update lastSeenUtc<br/>increment requestCount<br/>replace lastHeartbeat
-    end
-
-    Agg-->>Heartbeat: 200 OK
-    Heartbeat-->>Client: ack
-```
-
-A future maintenance phase will add a heartbeat-decay timer that transitions stale presences to `Stale`. Until then, the roster is "ever seen" — operators rely on `lastSeenUtc` to spot stale clients themselves.
-
----
-
-## 5. The gateway traffic snapshot
-
-A single `GatewayTrafficSnapshot` struct in the aggregator. `incrementGatewayRequest(bytesIn, bytesOut, isError)` mutates the counters; `setGatewayTrafficContext(...)` is called by the `/api/telemetry/gateway` route handler before each read so the snapshot's `gatewayState` / `gatewayHealth` come from a live `IMcpGateway::Probe()` rather than a stale cache.
+Every event in the system is a `TelemetryEvent`:
 
 ```json
 {
-  "gatewayType": "mcpjungle",
-  "gatewayState": "running",
-  "gatewayHealth": "healthy",
-  "mcpUrl": "http://0.0.0.0:8080/mcp",
-  "requestCount": 12849,
-  "errorCount": 7,
-  "bytesIn": 4209384,
-  "bytesOut": 17923847,
-  "lastObservedAtUtc": "2026-05-01T12:34:56Z"
+  "capturedAtUtc": "2026-05-15T08:42:13.812Z",
+  "component": "supervisor",
+  "severity": "warn",
+  "event": "pool_worker_restart",
+  "message": "Worker process exited unexpectedly, restarting (attempt 2/3)",
+  "data": {
+    "poolId": "nexus",
+    "pid": 14432,
+    "exitCode": 1
+  }
 }
 ```
 
-Counters are monotonic from runtime start; rates are computed by consumers.
+| Field | Type | Description |
+|-------|------|-------------|
+| `capturedAtUtc` | RFC 3339 | Timestamp recorded by the aggregator |
+| `component` | string | `installer`, `runtime`, `supervisor`, `shell` |
+| `severity` | string | `info`, `warn`, `error`, `critical` |
+| `event` | string | Machine-readable event kind slug |
+| `message` | string | Human-readable description |
+| `data` | object | Optional structured payload; schema varies by event kind |
 
 ---
 
-## 6. HTTP routes
+## Severity and persistence matrix
 
-| Method | Route | Returns / accepts |
-|---|---|---|
-| `GET` | `/api/telemetry/events?max=N` | Recent ring, max-N (default 100, capped at the 1024 ring size) |
-| `GET` | `/api/telemetry/clients` | Presence roster |
-| `GET` | `/api/telemetry/gateway` | Live `GatewayTrafficSnapshot`; refreshes from `IMcpGateway::Probe()` on each call |
-| `POST` | `/api/telemetry/heartbeat` | Body: `ClientHeartbeat`. Upserts presence, stores heartbeat |
+| Severity | Persisted to events.jsonl | SSE-streamed | Activity ring | Meaning |
+|----------|--------------------------|--------------|---------------|---------|
+| `info` | No | Yes | Yes | Normal operational tick |
+| `warn` | Yes | Yes | Yes | Degraded condition, no failure |
+| `error` | Yes | Yes | Yes | Failure within a component; recovery attempted |
+| `critical` | Yes | Yes | Yes | Unrecoverable; operator action required |
 
-The dashboard's Activity, Clients, and Gateway destinations consume these.
-
----
-
-## 7. Tests
-
-Seven tests added in PHASE-08:
-
-| Test | What it pins |
-|---|---|
-| `testTelemetryCategoryEnumRoundTrip` | All six category slugs round-trip |
-| `testTelemetrySeverityEnumRoundTrip` | All four severity slugs round-trip |
-| `testTelemetryEventJsonRequiredFields` | Schema-required event keys present |
-| `testClientHeartbeatHonestDefaultsAreUnavailable` | `-1.0` defaults at the type level |
-| `testClientHeartbeatJsonRoundTrip` | Heartbeat survives JSON round-trip including `sessionContext` |
-| `testClientPresenceShape` | Presence exposes all required fields, including nested heartbeat |
-| `testGatewayTrafficSnapshotShape` | All four monotonic counters + state/health/url/lastObserved fields |
-
-Plus FORBIDDEN-CONTRACT §4.3 / §4.4 / §4.5 / §8.1.
+`info` events exist only in the in-memory ring (512-event FIFO). Once the ring wraps, old `info` events are gone. `warn`/`error`/`critical` survive on disk via `events.jsonl` until log rotation discards the oldest rotation file.
 
 ---
 
-## 8. Where to next
+## Log rotation state machine (v0.10.21)
 
-- **What the dashboard does with this data** → [Dashboard](Dashboard) §Activity / §Clients
-- **The events the runtime emits at boot, gateway start, pool scale, etc.** → grep `recordEvent(` in `src/MasterControlApp/MasterControlRuntime.cpp`
-- **PDH host enrichment** → deferred; tagged `phase-08, deferred` in `mcos-memory`
-- **Heartbeat-decay sweeper** → deferred; tagged `phase-07, phase-08, deferred` in `mcos-memory`
-- **Schema** → [`docs/implementation/schemas/telemetry-event.schema.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/schemas/telemetry-event.schema.json)
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+stateDiagram-v2
+    direction LR
+    [*] --> Writing: service starts / new file
+
+    Writing --> SizeCheck: append event
+    SizeCheck --> Writing: size below 50 MB
+    SizeCheck --> Rotating: size >= 50 MB
+
+    Rotating --> RenameToRotating: rename events.jsonl\nto events.rotating
+    RenameToRotating --> ReplaceOld: rename events.rotating\nto events.1.jsonl
+    ReplaceOld --> CreateFresh: create new events.jsonl
+    CreateFresh --> Writing: resume appending
+
+    Rotating --> Writing: rename fails\ncontinue appending\nno event dropped
+```
+
+Two-file cap per component: `events.jsonl` (live, up to 50 MB) + `events.1.jsonl` (previous rotation, up to 50 MB). Total maximum per component: ~100 MB. If the rename fails, the function falls through and continues appending — better an oversized log than a dropped event. The rotation mutex (`writeMutex`) prevents concurrent writers from racing the rename.
+
+---
+
+## Persistent file locations
+
+All paths under `%PUBLIC%\Documents\Master Control Orchestration Server\logs\`:
+
+| File | Component | Severity written | Rotation |
+|------|-----------|-----------------|----------|
+| `installer\events.jsonl` | installer | all | 50 MB |
+| `runtime\events.jsonl` | runtime | warn, error, critical | 50 MB |
+| `runtime\telemetry.jsonl` | runtime | sampler stream (all) | 50 MB |
+| `supervisor\events.jsonl` | supervisor | all pool lifecycle | 50 MB |
+| `shell\events.jsonl` | shell | shell lifecycle | 50 MB |
+
+Rotated files use the `.1.jsonl` suffix. For example, when `runtime\events.jsonl` reaches 50 MB it becomes `runtime\events.1.jsonl` and a fresh `runtime\events.jsonl` starts.
+
+---
+
+## In-memory activity ring
+
+The activity ring holds the last **512 events** with monotonically increasing integer IDs. It is SSE-streamed on `GET /api/events`. Ring state is not persisted — a service restart clears it. Consumers that disconnect can resume from the last known ID.
+
+### SSE resume protocol (v0.10.16)
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+sequenceDiagram
+    participant C as SSE Consumer
+    participant API as /api/events
+
+    C->>API: GET /api/events
+    API-->>C: id: 510 data: pool_scaled
+    API-->>C: id: 511 data: client_connected
+    Note over C: Network interruption
+    C->>API: GET /api/events Last-Event-ID: 511
+    API-->>C: id: 512 data: resumed event
+    Note over C: or use query param alias
+    C->>API: GET /api/events?since=511
+    API-->>C: id: 512 data: resumed event
+```
+
+The `id:` line is emitted on every activity frame. Dashboard snapshot events are not a resumable sequence and carry no `id:`. Clients that send no watermark resume from the current ring head.
+
+---
+
+## PHASE-14 Slice A diagnostics routes (v0.11.0)
+
+Five new routes introduced in `v0.11.0` aggregate events from the per-component `events.jsonl` files on disk. They read from disk on each query via `DiagnosticsAggregator` — no separate database in Slice A.
+
+| Route | Purpose |
+|-------|---------|
+| `GET /api/diagnostics/events?max=&severity=&source=` | Filtered event query across all components, sorted recent-first |
+| `GET /api/diagnostics/summary` | `totalEvents` + `bySeverity` map + `byComponent` map + `latest5` array |
+| `GET /api/diagnostics/self-test` | Latest in-memory boot self-test snapshot (passed/failed + 40 rows) |
+| `GET /api/diagnostics/export?format=markdown` or `?format=json` | Full export; markdown caps each severity section at 50 events with truncation note |
+| `POST /api/diagnostics/clear` | Returns 501; functional clear with retention lands in Slice E |
+
+Slices B–E (MCP plugin tools, WinUI `DiagnosticsSectionControl`, browser tab, `SqliteDiagnosticsStore`) are deferred to v0.11.x.
+
+> **Alpha caveat:** The diagnostic aggregator reads disk on every request. At current event volumes (~50–200 events at runtime) this is fast. At higher volumes or after months of operation, Slice E's persistent store will add an in-memory ring and a retention pass. Until Slice E lands, a service restart clears the diagnostics API history (though the jsonl files on disk survive).
+
+---
+
+## Boot self-test
+
+At startup, the runtime runs **40 self-test rows** and caches the result in memory. As of `v0.11.0-alpha.1` all 40 pass.
+
+Self-test categories: `http_endpoint`, `gateway`, `pool_handshake`, `sub_agent`, `telemetry`, `process`.
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:7300/api/diagnostics/self-test' |
+    Select-Object passed, failed
+# passed : 40
+# failed : 0
+```
+
+---
+
+## The honest-unavailable rule
+
+`-1.0` means the metric was not reported by the client. It is **never** `0.0`, and never silently dropped. This applies to all `ClientHeartbeat` and `WorkerTelemetry` numeric fields.
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart LR
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+
+    HB["ClientHeartbeat\ncpuPercent field"]:::core
+    HB -->|"field absent or value is -1.0"| UA["renders: unavailable"]:::pool
+    HB -->|"value is 0.0"| ZERO["renders: 0 percent (idle)"]:::pool
+    HB -->|"value is 73.4"| VAL["renders: 73 percent"]:::pool
+    HB -->|"raw toFixed without formatMetric"| FORB["FORBIDDEN\nFORBIDDEN-CONTRACT 8.1"]:::gov
+```
+
+`HostTelemetrySnapshot` (PDH-direct host metrics) is the documented exception — `0%` there genuinely means idle because PDH measures the host directly. On AI-client and worker telemetry surfaces the runtime cannot distinguish idle from unreported without the sentinel.
+
+The dashboard's `formatMetric()` function in `resources/web/app.js` is the single enforced render path for `ClientHeartbeat` and `WorkerTelemetry` numeric data.
+
+---
+
+## Telemetry HTTP routes
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/telemetry/events` | Recent ring events; alias-aware `?max=` / `?limit=` / `?count=` / `?n=` / `?top=` |
+| `POST` | `/api/telemetry/heartbeat` | Upsert client presence; unknown keys returned in `droppedKeys` |
+| `GET` | `/api/activity` | Activity ring snapshot |
+| `GET` | `/api/activity/health` | Ring health metadata |
+| `GET` | `/api/events` | SSE stream with `Last-Event-ID` + `?since=` resume |
+
+---
+
+## Reading telemetry from PowerShell
+
+```powershell
+$base    = "http://127.0.0.1:7300"
+$logRoot = "$env:PUBLIC\Documents\Master Control Orchestration Server\logs"
+
+# Last 50 events from the in-memory ring
+Invoke-RestMethod "$base/api/telemetry/events?max=50" | ConvertTo-Json -Depth 4
+
+# Recent warn+ events from the diagnostics surface
+Invoke-RestMethod "$base/api/diagnostics/events?severity=warn&max=20" | ConvertTo-Json -Depth 4
+
+# Tail the persistent warn+ log file directly
+Get-Content "$logRoot\runtime\events.jsonl" -Tail 50 -Wait
+
+# Tail supervisor events for pool crash diagnosis
+Get-Content "$logRoot\supervisor\events.jsonl" -Tail 100 -Wait
+
+# Export a diagnostic snapshot as markdown
+Invoke-RestMethod "$base/api/diagnostics/export?format=markdown" |
+    Out-File "mcos-diag-$(Get-Date -Format yyyyMMdd-HHmm).md"
+```
+
+---
+
+## Sending a test heartbeat
+
+```powershell
+$body = @{
+    clientId               = 'test-client-1'
+    clientType             = 'generic-mcp'
+    version                = 'manual-test'
+    ipAddress              = '127.0.0.1'
+    sentAtUtc              = (Get-Date).ToUniversalTime().ToString('o')
+    cpuPercent             = -1.0   # unavailable -- honest sentinel
+    memoryPercent          = -1.0
+    gpuPercent             = -1.0
+    gpuMemoryMb            = -1.0
+    bytesSentPerSecond     = 0
+    bytesReceivedPerSecond = 0
+    sessionContext         = @{ note = 'manual heartbeat for testing' }
+} | ConvertTo-Json -Depth 4
+
+Invoke-RestMethod -Method POST `
+    -Uri 'http://127.0.0.1:7300/api/telemetry/heartbeat' `
+    -ContentType 'application/json' `
+    -Body $body
+```
+
+Send `-1.0` for any metric you cannot measure. The dashboard renders it as `unavailable`.
+
+---
+
+## Related pages
+
+[API-Reference](API-Reference) · [Architecture](Architecture) · [Daily-Operations](Daily-Operations) · [Worker-Pools](Worker-Pools) · [Dashboard](Dashboard) · [Troubleshooting](Troubleshooting) · [Versions](Versions)

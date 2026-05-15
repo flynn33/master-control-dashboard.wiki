@@ -1,473 +1,233 @@
 # Governance
 
-![phase](https://img.shields.io/badge/phase-7-00f6ff?style=flat-square)
-![authority](https://img.shields.io/badge/authority-CLU-00aacc?style=flat-square)
+> **Type:** Reference · **Audience:** Operators, integration engineers, anyone consuming or enforcing CLU/Forsetti governance · **Version:** v0.11.0-alpha.1
+
+![authority](https://img.shields.io/badge/authority-CLU-00f6ff?style=flat-square)
 ![framework](https://img.shields.io/badge/framework-Forsetti-5a00e8?style=flat-square)
-![actions](https://img.shields.io/badge/action%20kinds-15-1cf2c1?style=flat-square)
-![outcomes](https://img.shields.io/badge/outcomes-Allow%20%7C%20Block%20%7C%20Defer-031018?style=flat-square)
+![outcomes](https://img.shields.io/badge/outcomes-Allow%20%7C%20Block%20%7C%20RequiresApproval-1cf2c1?style=flat-square)
+![platforms](https://img.shields.io/badge/bundles-Windows%20%E2%80%A2%20macOS%20%E2%80%A2%20iOS-ff00d9?style=flat-square)
 
-> **The Command Logic Unit is the runtime governance authority for MCOS.**
-> Every privileged mutation passes through `enforceAction` and resolves to **Allow**, **Block**, or **RequiresOperatorApproval** before the route handler applies it.
-> CLU is not a logger. It is a gate.
+The **Command Logic Unit (CLU)** is the runtime governance authority for MCOS. Every privileged mutation — adding a pool, changing configuration, modifying a client record — passes through CLU's `enforceAction` and resolves to one of three outcomes before the route handler applies it. CLU distributes Forsetti-aligned governance bundles to LAN AI clients and evaluates decisions. It is not an authentication system.
 
 ---
 
-## 1. Mental model
+## How CLU and Forsetti relate
 
 ```mermaid
-flowchart LR
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart TB
     classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0008,stroke:#FF2D55,color:#FFC0CB;
-    classDef warn fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
+    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
 
-    Req[Mutation request<br/>+ resolved actor]:::accent
-    Priv{Privilege held?}:::accent
-    Auto{Autonomous bypass<br/>applies?}:::accent
-    Clu[CLU.enforceAction]:::accent
-    Allow([Allow → run handler]):::good
-    Block([Block → 403]):::bad
-    Defer([Defer → 202 + queue]):::warn
+    subgraph Forsetti[Forsetti Framework - vendored]
+        FM[ForsettiManifests<br/>Policies + Agents + Contracts<br/>Schemas + Standards]:::store
+        FAE[Forsetti Agentic Edition<br/>share/Forsetti-Agentic-Edition/]:::store
+    end
 
-    Req --> Priv
-    Priv -->|no| Auto
-    Priv -->|yes| Clu
-    Auto -->|yes Mcp/SubAgent create| Allow
-    Auto -->|no| Block403[403 missing privilege]:::bad
-    Clu --> Allow
-    Clu --> Block
-    Clu --> Defer
+    subgraph CLU[Command Logic Unit]
+        GBS[GovernanceBundleService<br/>composes per-platform bundles]:::accent
+        GDS[Decisions service<br/>enforceAction]:::accent
+        GPS[Profile summary<br/>profileSummary]:::accent
+    end
+
+    subgraph Routes[Admin HTTP - port 7300]
+        R1[GET /api/governance/bundles/windows]:::gov
+        R2[GET /api/governance/bundles/macos]:::gov
+        R3[GET /api/governance/bundles/ios]:::gov
+        R4[GET /api/governance/decisions]:::gov
+        R5[POST /api/governance/decisions]:::gov
+        R6[GET /api/governance/profile]:::gov
+        R7[GET /api/governance/agentic-edition/manifest]:::gov
+    end
+
+    Forsetti --> CLU
+    CLU --> Routes
 ```
 
-CLU runs **after** the privilege gate. The privilege gate is a hard binary check on a flag; CLU is a soft posture/rule check that can defer instead of block.
+**Key distinction:** Forsetti is the *framework* — it defines policies, agents, contracts, schemas, and standards. CLU is the *runtime distributor* — it packages that material into versioned, checksummed bundles per platform and evaluates actions against it.
 
 ---
 
-## 2. Doctrine
+## Governance request flow
 
-CLU enforces the Forsetti operating principles applied to the LAN client control plane:
-
-> **D1 — Contract before action.** Every mutation declares its action kind and target. There are no "miscellaneous" routes; every privileged path maps to one of the 15 action kinds.
-
-> **D2 — Scope is binding.** Privileges define what a client may do. Autonomous mode widens *only* the create-on-shared-fabric scope, nothing else.
-
-> **D3 — Truthfulness is mandatory.** Failed mutations surface explicit error messages with the missing privilege, blocked rule, or deferred decision id. No silent failures, no opaque 500s.
-
-> **D4 — Governance overrides convenience.** A blocked posture refuses mutations even when the privilege is held. An operator who wants to bypass governance must change the profile, not the privilege.
-
-> **D5 — No meaningful autonomous action without declared scope.** Autonomous mode requires both the per-client `autonomousMode = true` flag **and** the global `aiAutonomyEnabled = true` configuration. Both must be true (CLU-C001 / CLU-C009).
-
-These doctrine items are encoded in [`resources/clu/governance-profile.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/resources/clu/governance-profile.json) and served by `GET /api/clu`.
-
----
-
-## 3. The two-stage gate — sequence
+This is the complete path from an AI client request to bundle delivery and optional callback.
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 sequenceDiagram
-    autonumber
-    participant Agent
-    participant Middleware as Identity middleware
-    participant Route as Route handler
-    participant Priv as Privilege gate
-    participant CLU
-    participant Queue as Approval queue
-    participant Activity as Activity ring
+    participant C as LAN AI Client
+    participant OB as Onboarding Profile
+    participant GW as Admin HTTP port 7300
+    participant CLU as GovernanceBundleService
+    participant FS as Forsetti Manifests
+    participant Q as Operator Decision Queue
 
-    Agent->>Middleware: POST /api/runtime/mcp-servers<br/>X-MCOS-Client-Id: alpha
-    Middleware->>Middleware: Resolve LanClient(alpha)
-    Middleware->>Middleware: lastSeenUtc := now
-    Middleware->>Route: forward + AuthenticatedRequestContext
+    C->>OB: GET /api/onboarding/claude-code
+    OB-->>C: profile with governanceBundleUrl
+    Note over C,OB: profile.governanceBundleUrl = .../bundles/windows
 
-    Route->>Priv: requireFlag(canCreateMcpServers)
-    alt missing flag, not autonomous
-        Priv-->>Route: deny
-        Route-->>Agent: 403 missing privilege
-    else flag held or autonomous bypass
-        Priv-->>Route: ok
-    end
+    C->>GW: GET /api/governance/bundles/windows
+    GW->>CLU: bundleFor("windows")
+    CLU->>FS: load governance-profile.json + forsetti instructions
+    CLU-->>GW: GovernanceBundle (manifest + checksum + version)
+    GW-->>C: 200 JSON bundle
 
-    Route->>CLU: enforceAction(McpServerCreate, actor, target)
-    alt outcome = Block
-        CLU-->>Route: { Block, ruleId, message }
-        Route->>Activity: governance-blocked
-        Route-->>Agent: 403 outcome=block
-    else outcome = RequiresOperatorApproval
-        CLU-->>Route: { Defer, ruleId, message }
-        Route->>Queue: stageDeferred(action, payload)
-        Route->>Activity: governance-deferred
-        Route-->>Agent: 202 deferredActionId
-    else outcome = Allow
-        CLU-->>Route: { Allow }
-        Route->>Route: apply mutation
-        Route->>Activity: mcp-server-created
-        Route-->>Agent: 200 succeeded
+    C->>GW: POST /api/governance/decisions
+    Note right of C: GovernanceEnforcementRequest body
+    GW->>CLU: enforceAction(request)
+    CLU-->>GW: GovernanceEnforcementDecision
+
+    alt Allow
+        GW-->>C: 200 allowed decision
+    else Block
+        GW-->>C: 200 blocked decision
+    else RequiresOperatorApproval
+        GW->>Q: queue for operator review
+        GW-->>C: 200 deferred decision
+        Q-->>GW: operator approves/rejects via dashboard
     end
 ```
 
 ---
 
-## 4. The 15 action kinds
+## Bundle delivery contract
 
-`include/MasterControl/MasterControlModels.h:GovernanceActionKind`. The slug appears in JSON payloads, activity events, and approval queue records.
+A `GovernanceBundle` is a self-describing JSON document. Every field is machine-readable. Clients must validate the checksum before acting on bundle contents.
 
-| Kind | Slug | Triggered by |
-| --- | --- | --- |
-| `Unknown` | `unknown` | Sentinel — never produced by a real route |
-| `ClientRegister` | `client_register` | `POST /api/clients`, `POST /api/clients/{id}/enable` |
-| `ClientPrivilegeChange` | `client_privilege_change` | `POST /api/clients/{id}/privileges` |
-| `ClientAutonomousModeChange` | `client_autonomous_mode_change` | `POST /api/clients/{id}/autonomous-mode` |
-| `ClientRevoke` | `client_revoke` | `POST /api/clients/{id}/disable`, `DELETE /api/clients/{id}` |
-| `McpServerCreate` | `mcp_server_create` | `POST /api/runtime/mcp-servers` (new id) |
-| `McpServerModify` | `mcp_server_modify` | `POST /api/runtime/mcp-servers` (existing id) |
-| `McpServerRemove` | `mcp_server_remove` | `POST /api/runtime/mcp-servers/remove` |
-| `SubAgentCreate` | `sub_agent_create` | `POST /api/runtime/subagents` (new id) |
-| `SubAgentModify` | `sub_agent_modify` | `POST /api/runtime/subagents` (existing id) |
-| `SubAgentRemove` | `sub_agent_remove` | `POST /api/runtime/subagents/remove` |
-| `ModuleEnable` | `module_enable` | `POST /api/forsetti/modules/state` (action `enable`) |
-| `ModuleDisable` | `module_disable` | `POST /api/forsetti/modules/state` (action `disable` or `remove`) |
-| `GovernancePolicyChange` | `governance_policy_change` | Direct CLU profile edits — **always deferred** |
-| `RemoteInstall` | `remote_install` | `POST /api/install/{repo,zip}` for remote sources |
+| Field | Type | Description |
+|---|---|---|
+| `platform` | string | `windows`, `macos`, or `ios` |
+| `version` | string | Semver of the governance snapshot (e.g. `1.0.0`) |
+| `checksum` | string | SHA-256 hex digest over canonical content (excludes `checksum` + `timestamp`) |
+| `timestamp` | string | ISO-8601 UTC generation time |
+| `rules` | array of string | Human-readable governance directives |
+| `machineRules` | object | Machine-readable policy keys (action → outcome hints) |
+| `forsettiFrameworkVersion` | string | Vendored Forsetti version string |
+| `forsettiInstructionsUrl` | string | URL to fetch the full Forsetti instructions document |
+| `cluProfileUrl` | string | Back-reference to `/api/governance/profile` |
+| `decisionsUrl` | string | Back-reference to `/api/governance/decisions` |
+
+### Checksum verification
+
+```bash
+# Fetch the bundle
+curl -s http://MCOS_HOST:7300/api/governance/bundles/windows -o bundle.json
+
+# Extract checksum from bundle
+EXPECTED=$(jq -r '.checksum' bundle.json)
+
+# Recompute over canonical fields (strip checksum + timestamp, sort keys)
+jq 'del(.checksum, .timestamp)' bundle.json | jq -cS . | sha256sum
+```
+
+The SHA-256 is computed over a canonical JSON representation with `checksum` and `timestamp` fields excluded and keys in deterministic order.
 
 ---
 
-## 5. The three outcomes
+## Route reference
 
-```mermaid
-flowchart TD
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0008,stroke:#FF2D55,color:#FFC0CB;
-    classDef warn fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
+| Route | Method | Description |
+|---|---|---|
+| `/api/governance/bundles` | GET | List supported platforms (`["windows","macos","ios"]`) |
+| `/api/governance/bundles/windows` | GET | Windows Forsetti governance bundle |
+| `/api/governance/bundles/macos` | GET | macOS Forsetti governance bundle |
+| `/api/governance/bundles/ios` | GET | iOS Forsetti governance bundle |
+| `/api/governance/bundles/<unknown>` | GET | 404 — unknown platform rejected at the route layer |
+| `/api/governance/decisions` | GET | Contract documentation (action enum, outcome enum, request shape) |
+| `/api/governance/decisions` | POST | Evaluate a `GovernanceEnforcementRequest` through CLU |
+| `/api/governance/profile` | GET | Summary of CLU posture (version, platform count, rule count) |
+| `/api/governance/agentic-edition/manifest` | GET | Forsetti Agentic Edition document manifest (catalog by type) |
+| `/api/governance/agentic-edition/document/<rel-path>` | GET | Fetch individual Forsetti document by relative path |
 
-    Allow[Allow]:::good --> AllowOut[Route handler executes<br/>HTTP 200]
-    Block[Block]:::bad --> BlockOut[Mutation refused<br/>HTTP 403<br/>ruleId + message]
-    Defer[RequiresOperatorApproval]:::warn --> DeferOut[Mutation staged<br/>HTTP 202<br/>deferredActionId]
+> **Platform validation** was added in v0.9.35. Before that, unknown platform keys silently returned the Windows bundle. Now `/api/governance/bundles/freebsd` returns 404 with a clear error.
 
-    DeferOut --> Approve{Operator decides}:::accent
-    Approve -->|approve| Apply[Apply original mutation<br/>governance-approved event]:::good
-    Approve -->|reject| Reject[Mutation discarded<br/>governance-rejected event<br/>+ optional reason]:::bad
-```
+---
 
-**Response envelope** for every outcome:
+## Decision endpoint
+
+`POST /api/governance/decisions` accepts a `GovernanceEnforcementRequest` and returns a `GovernanceEnforcementDecision`.
+
+### Request shape
 
 ```json
 {
-  "succeeded": true,
-  "outcome": "allow | block | requires_operator_approval",
-  "actor": "alpha",
-  "ruleId": "CLU-C002",
-  "message": "human-readable explanation",
-  "deferredActionId": "deferred-7",
-  "blockingFindings": [ { "code": "...", "detail": "..." } ]
+  "action": "pool_add",
+  "actor": "claude-code-client-abc123",
+  "context": {
+    "poolId": "my-new-sqlite-pool",
+    "kind": "mcp-server"
+  }
 }
 ```
 
-`deferredActionId` is present **only** when outcome is `requires_operator_approval`. `blockingFindings` is present only when outcome is `block` (and only for actions that produced findings, e.g. CLU-C008 envelope checks).
+### Response shape
 
----
-
-## 6. Default outcomes per kind
-
-| Action kind | Posture: `pass` | Posture: `blocked` | Special rules |
-| --- | --- | --- | --- |
-| `McpServerCreate` | Allow | Block (CLU-C002) | Autonomous bypass skips this gate entirely |
-| `McpServerModify` | Allow | Block | — |
-| `McpServerRemove` | Allow | Block | — |
-| `SubAgentCreate` | Allow | Block | Autonomous bypass skips this gate entirely |
-| `SubAgentModify` | Allow | Block | — |
-| `SubAgentRemove` | Allow | Block | — |
-| `ClientRegister` | Allow | Block | — |
-| `ClientPrivilegeChange` | Allow | Block | — |
-| `ClientAutonomousModeChange` | Allow on disable; Allow-when-`aiAutonomyEnabled` on enable | Block | CLU-C009 (enable requires global flag) |
-| `ClientRevoke` | Allow | Block | — |
-| `ModuleEnable` | Allow | Block | — |
-| `ModuleDisable` | Allow | Block | — |
-| `GovernancePolicyChange` | **Defer** | **Defer** | CLU-C010 — *always* operator approval |
-| `RemoteInstall` | Allow + envelope check | Block | CLU-C008 envelope, CLU-C005 provenance |
-| `Unknown` | Block | Block | Sentinel — should never occur |
-
-Future profile rules can flip individual kinds to `RequiresOperatorApproval` per environment without code changes.
-
----
-
-## 7. Autonomous-mode bypass
-
-```mermaid
-flowchart TD
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0008,stroke:#FF2D55,color:#FFC0CB;
-    classDef warn fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
-
-    A[Action arrives] --> K{kind?}
-    K -->|McpServerCreate or<br/>SubAgentCreate| AC{actor.autonomousMode<br/>= true AND<br/>aiAutonomyEnabled = true}
-    K -->|anything else| FullGate[Full two-stage gate]:::accent
-
-    AC -->|yes| Bypass[Skip privilege check<br/>Skip CLU enforceAction<br/>Apply directly]:::good
-    AC -->|no| FullGate
-
-    Bypass --> Activity[Activity event fires<br/>actor labeled autonomous]:::good
-    FullGate --> Result[Allow / Block / Defer]:::accent
+```json
+{
+  "action": "pool_add",
+  "outcome": "allow",
+  "reason": "Action is within CLU governance scope for this actor.",
+  "requiresOperatorApproval": false
+}
 ```
 
-**The bypass scope is intentionally narrow:**
+### Outcome values
 
-- ✅ `McpServerCreate` — autonomous bypass applies
-- ✅ `SubAgentCreate` — autonomous bypass applies
-- ❌ `McpServerModify`, `Remove` — full gate
-- ❌ `SubAgentModify`, `Remove` — full gate
-- ❌ Any client / module / governance action — full gate
+| Outcome | Meaning |
+|---|---|
+| `allow` | CLU permits the action; route handler proceeds |
+| `block` | CLU denies; route returns 403 |
+| `requires_operator_approval` | Queued to the operator decision queue; action deferred |
 
-The bypass exists so an autonomous AI agent can build out the shared fabric without per-action approvals while still being **unable** to remove or rewrite work it didn't create.
+### Action enum (partial — GET /api/governance/decisions for full list)
+
+`pool_add`, `pool_remove`, `pool_scale`, `pool_drain`, `client_register`, `client_remove`, `remote_install`, `config_change`, `governance_bundle_request`, `mcp_server_add`, `sub_agent_add`, `privilege_grant`, `privilege_revoke`, `autonomous_mode_enable`, `autonomous_mode_disable`
 
 ---
 
-## 8. The approval queue
+## Operator decision queue
 
-`IGovernanceApprovalQueueService` (process-memory; **not persisted across restart**). Each deferred record preserves:
+When CLU resolves an action to `requires_operator_approval`, the request is held in an in-memory queue. The operator approves or rejects from either surface.
 
-- Action kind + slug
-- Actor (resolving clientId, or `operator` for the synthetic context)
-- Target id
-- Original payload (verbatim — re-applied on approve)
-- Triggering rule id
-- Timestamps (staged, decided)
-- Decision (pending / approved / rejected) + optional reason
+**Browser dashboard:** Governance section → Approval queue card.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Pending: enforceAction → Defer
-    Pending --> Approved: POST /approvals/{id}/approve
-    Pending --> Rejected: POST /approvals/{id}/reject
-    Approved --> [*]: action applied + governance-approved
-    Rejected --> [*]: action discarded + governance-rejected
+**WinUI Shell:** Governance deck → Pending decisions.
+
+**API:** No direct approval route is exposed in v0.11.0-alpha.1; approvals flow through the dashboard surfaces. The decision queue is advisory — requests are not automatically retried after approval.
+
+---
+
+## Forsetti manifest compliance
+
+The `scripts\check-mastercontrol-forsetti.ps1` script validates that MCOS module boundaries are intact and that the vendored Forsetti framework code has not been modified. This runs as a release-gate check before every version tag.
+
+Forsetti Agentic Edition documents live at:
+
+```
+C:\Program Files\Master Control Orchestration Server\share\Forsetti-Agentic-Edition\
 ```
 
-### Routes
-
-| Method | Route | Privilege | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/clu/approvals` | none | List all deferred actions (pending + decided) |
-| `POST` | `/api/clu/approvals/{id}/approve` | `canChangeGovernancePolicy` | Approve and apply (or hand back to the originating route) |
-| `POST` | `/api/clu/approvals/{id}/reject` | `canChangeGovernancePolicy` | Reject with optional `{ "reason": "..." }` body |
-
-Rejected actions stay in the listing for audit. The queue is bounded only by available memory; restart clears everything.
-
-### Browser surface
-
-The dashboard's **Governance** destination renders pending and decided rows with one-click Approve / Reject. Hovering a row reveals the original payload and the rule that fired.
+The runtime exposes a manifest and per-document fetch surface (`/api/governance/agentic-edition/manifest` and `/api/governance/agentic-edition/document/<rel-path>`). Path traversal (any `..` or backslash in the relative path) is rejected with 400.
 
 ---
 
-## 9. The CLU rule catalog
+## Governance in DNS-SD TXT records
 
-The full text lives in [`resources/clu/governance-profile.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/resources/clu/governance-profile.json) and is served by `GET /api/clu`. Identifiers shown here are the ones `enforceAction` may emit in `ruleId`.
+When MCOS advertises itself on the LAN via DNS-SD, it includes these governance-relevant TXT fields:
 
-| Rule | Severity | Domain | Purpose |
-| --- | --- | --- | --- |
-| `CLU-C001` | critical | doctrine | No meaningful autonomous action without declared scope |
-| `CLU-C002` | critical | posture | No unsafe open-LAN posture without explicit operator intent |
-| `CLU-C003` | high | posture | Troubleshooting bypass must remain visible and temporary |
-| `CLU-C005` | high | install | Imported software provenance must remain visible |
-| `CLU-C006` | medium | export | Gateway and config-bundle exports must remain available |
-| `CLU-C008` | high | resources | Managed Resource Envelope (CPU / memory / bandwidth / storage gates) |
-| `CLU-C009` | high | autonomy | Autonomous mode requires global `aiAutonomyEnabled` |
-| `CLU-C010` | high | governance | Governance profile edits require operator approval |
-| `CLU-S001` | medium | shared fabric | Shared fabric is universal for use (informational) |
-| `CLU-S002` | high | attribution | Mutations attributed to actor (untraceable mutations refused) |
-
-### Severity meaning
-
-| Severity | Behavior |
-| --- | --- |
-| `critical` | Block on violation. Cannot be deferred. |
-| `high` | Block or defer per profile. May be promoted to operator approval. |
-| `medium` | Block or defer per profile. Often informational. |
-
----
-
-## 10. Reading governance state
-
-```bash
-# Full governance snapshot — doctrine, roles, rules, posture
-curl http://127.0.0.1:7300/api/clu | jq
-
-# Pending + decided approvals
-curl http://127.0.0.1:7300/api/clu/approvals | jq '.[] | {id, kind, decision, ruleId}'
-
-# Posture only
-curl http://127.0.0.1:7300/api/clu | jq .posture
-
-# Profile only (live, may differ from bundle's pinned rules text)
-curl http://127.0.0.1:7300/api/client/governance/profile \
-  -H "X-MCOS-Client-Id: alpha" | jq
+```
+clu=true
+forsetti=true
+governance_path=/api/governance/bundles
 ```
 
-The dashboard's **Governance** destination renders the same data with rule severities color-coded (critical = red, high = amber, medium = cyan).
+LAN clients that do DNS-SD discovery can bootstrap their governance bundle URL from the TXT records without a prior onboarding call.
 
 ---
 
-## 11. Worked example — deferred policy edit
+## Related pages
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Op as Operator
-    participant MCOS
-    participant Q as Approval queue
-    participant Profile as governance-profile.json
-
-    Op->>MCOS: POST /api/clu/profile<br/>{ ...new doctrine... }
-    Note over MCOS: action = GovernancePolicyChange<br/>CLU-C010 → always defer
-    MCOS->>Q: stage deferred-1<br/>(actor=operator, payload=raw json)
-    MCOS-->>Op: 202 { deferredActionId: "deferred-1", ruleId: "CLU-C010" }
-    Op->>MCOS: GET /api/clu/approvals
-    MCOS-->>Op: [ { id: deferred-1, kind: governance_policy_change, decision: pending } ]
-    Op->>MCOS: POST /api/clu/approvals/deferred-1/approve
-    MCOS->>Profile: write new profile to disk
-    MCOS->>Q: mark deferred-1 approved
-    MCOS-->>Op: 200 { applied: true }
-    Note over MCOS: activity ring:<br/>governance-deferred → governance-approved
-```
-
-```bash
-# Step 1 — operator submits an edit
-curl -X POST http://127.0.0.1:7300/api/clu/profile \
-  -H "Content-Type: application/json" \
-  -d @new-profile.json
-# 202 Accepted
-# {
-#   "succeeded": true,
-#   "outcome": "requires_operator_approval",
-#   "deferredActionId": "deferred-1",
-#   "ruleId": "CLU-C010",
-#   "message": "Governance policy edits require operator approval.",
-#   "actor": "operator"
-# }
-
-# Step 2 — review the queue
-curl http://127.0.0.1:7300/api/clu/approvals
-
-# Step 3 — approve
-curl -X POST http://127.0.0.1:7300/api/clu/approvals/deferred-1/approve
-
-# Step 4 — verify activity
-curl 'http://127.0.0.1:7300/api/runtime/activity?limit=4' | jq '.events[] | .kind'
-# "governance-deferred"
-# "governance-approved"
-```
-
----
-
-## 12. Worked example — autonomous-create burst
-
-```bash
-# Two clients, only one autonomous
-curl -X POST http://127.0.0.1:7300/api/clients \
-  -H "Content-Type: application/json" \
-  -d '{ "clientId":"alpha", "displayName":"Alpha autonomous", "clientType":"claude_code" }'
-curl -X POST http://127.0.0.1:7300/api/clients/alpha/autonomous-mode \
-  -H "Content-Type: application/json" -d '{ "autonomousMode": true }'
-
-curl -X POST http://127.0.0.1:7300/api/clients \
-  -H "Content-Type: application/json" \
-  -d '{ "clientId":"bravo", "displayName":"Bravo gated", "clientType":"codex" }'
-# bravo gets only canCreateMcpServers
-curl -X POST http://127.0.0.1:7300/api/clients/bravo/privileges \
-  -H "Content-Type: application/json" \
-  -d '{ "canCreateMcpServers": true }'
-
-# alpha creates 5 MCP servers, no approval prompts
-for i in 1 2 3 4 5; do
-  curl -X POST http://127.0.0.1:7300/api/runtime/mcp-servers \
-    -H "Content-Type: application/json" \
-    -H "X-MCOS-Client-Id: alpha" \
-    -d "{ \"id\":\"alpha-fs-$i\", \"displayName\":\"alpha fs $i\", \"kind\":\"stdio\", \"endpoint\":\"fs-$i\", \"args\":[] }"
-done
-# Five 200 OKs
-
-# bravo tries to remove one of alpha's servers without canRemoveMcpServers
-curl -X POST http://127.0.0.1:7300/api/runtime/mcp-servers/remove \
-  -H "Content-Type: application/json" \
-  -H "X-MCOS-Client-Id: bravo" \
-  -d '{ "id": "alpha-fs-3" }'
-# 403 { "errorMessage": "Required privilege missing: canRemoveMcpServers" }
-```
-
----
-
-## 13. Worked example — blocked posture
-
-When `posture` is `blocked` (e.g. CLU-C002 fired on an unsafe LAN), every catalog mutation refuses regardless of privilege:
-
-```bash
-curl -X POST http://127.0.0.1:7300/api/runtime/mcp-servers \
-  -H "Content-Type: application/json" \
-  -H "X-MCOS-Client-Id: alpha" \
-  -d '{ "id":"x", "displayName":"X", "kind":"stdio", "endpoint":"x", "args":[] }'
-# 403
-# {
-#   "succeeded": false,
-#   "outcome": "block",
-#   "ruleId": "CLU-C002",
-#   "message": "Posture is blocked; mutations refused.",
-#   "blockingFindings": [ { "code": "open_lan", "detail": "bind 0.0.0.0 without operator override" } ]
-# }
-```
-
-The block clears when posture returns to `pass` — no manual reset.
-
----
-
-## 14. Audit trail — what's recorded
-
-Every CLU outcome appends to the activity ring:
-
-| Outcome | Event kind |
-| --- | --- |
-| Allow + applied | `<entity>-created` / `<entity>-modified` / `<entity>-removed` |
-| Block | `governance-blocked` |
-| Defer | `governance-deferred` |
-| Approve | `governance-approved` |
-| Reject | `governance-rejected` |
-
-Each event carries:
-
-- `actor` — resolving `clientId` or `operator`
-- `kind` — the event kind above
-- `targetId` — affected entity
-- `details` — JSON object with `actionKind`, `ruleId`, `outcome`, `deferredActionId` (when present)
-- `recordedAtUtc`
-
-The ring holds the last 512 events. For long-term audit, scrape `/api/runtime/activity` periodically or stream `/api/runtime/activity/telemetry`.
-
----
-
-## 15. Common operator FAQ
-
-> **Q: Can I disable CLU?**
-> No. CLU is a protected Forsetti module (`com.mastercontrol.command-logic-unit`). Disabling it is refused by the module manager. The closest you can get is editing the profile to make every action `Allow` — but that's still a deferred change requiring operator approval (CLU-C010, recursively).
-
-> **Q: Where do deferred actions live across restarts?**
-> They don't. The queue is process-memory. Approving before restart applies the action; restart wipes pending entries. This is intentional — long-pending decisions are stale by definition. Re-submit if needed.
-
-> **Q: Can autonomous clients edit governance?**
-> No. Autonomous mode bypasses *only* `McpServerCreate` and `SubAgentCreate`. `GovernancePolicyChange` always defers, autonomous or not.
-
-> **Q: Why does the bundle pin `rules` text but not the full profile?**
-> Static text in the bundle is human-readable; the live profile changes. The bundle exposes `governance.profileEndpoint` for any agent that needs the live read.
-
-> **Q: How do I tell which rule fired?**
-> `ruleId` is in the response body and the activity event details.
-
----
-
-## 16. See also
-
-- [LAN Clients](LAN-Clients) — actors that CLU governs
-- [Privileges](Privileges) — the first stage of the gate
-- [Client Config Bundle](Client-Config-Bundle) — bundle's `governance.*` block
-- [API Reference](API-Reference) — every governance route
-- [Architecture](Architecture) — CLU's place in the request lifecycle
-- [ADR-001](ADR-001-lan-client-control-plane) — why the gate is two-stage
+[CLU Governance](CLU-Governance) · [Privileges](Privileges) · [Architecture](Architecture) · [API Reference](API-Reference) · [Onboarding](Onboarding) · [LAN Discovery](LAN-Discovery) · [Worker Pools](Worker-Pools) · [Versions](Versions)

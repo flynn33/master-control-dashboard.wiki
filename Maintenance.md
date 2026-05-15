@@ -1,248 +1,336 @@
 # Maintenance
 
-Update, repair, back up, restore, uninstall. The infrequent tasks that nonetheless need to be reproducible.
+> **Type:** Runbook · **Audience:** Operators · **Version:** `v0.11.0-alpha.1` · **Time:** 5–30 min depending on task
 
-For day-to-day operations (health check, pool admin, governance approvals) see [Daily Operations](Daily-Operations).
+Install, repair, upgrade, backup, and uninstall procedures for MCOS. All MSI operations require an **elevated PowerShell session**. For day-to-day operations see [Daily-Operations](Daily-Operations). For build and packaging see [Operations](Operations).
 
 ---
 
-## Upgrade to a new version
+## What files matter for backup
 
-The MSI handles upgrades cleanly via WiX `MajorUpgrade` — installing a new MSI on a host that already has an older MCOS removes the old version first, then installs the new one. Configuration, pool definitions, and registry hooks survive.
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart TD
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
 
-### From a release MSI
-```powershell
-# 1. Stop the service so the upgrade does not collide with running children
-Stop-Service MasterControlOrchestrationServer
+    Root["%PUBLIC%\\Documents\\Master Control Orchestration Server\\"]:::core
+    Root --> Config["mcos.config.json\nHIGH priority\nPool definitions + LAN clients\n+ operator config + active profile"]:::gov
+    Root --> Logs["logs\\\ninstaller runtime supervisor shell\nevents.jsonl per-component"]:::store
+    Root --> Export["exports\\\nGenerated config bundles\nGovernance packs - regenerable"]:::pool
 
-# 2. Run the new MSI (interactive)
-msiexec /i "<path>\MasterControlOrchestrationServer-vX.Y.Z-win-x64.msi"
-
-# Or silent with full logging
-msiexec /i "<...>.msi" /qn /l*v "$env:TEMP\mcos-upgrade-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
-
-# 3. Confirm it came up
-Get-Service MasterControlOrchestrationServer | Format-Table -AutoSize
-& "C:\Program Files\Master Control Orchestration Server\MasterControlBootstrapper.exe" preflight --json-output
+    Config --> MinBackup["Minimum viable backup:\nconfig file only"]:::pool
+    Logs --> FullBackup["Full backup:\nconfig + logs + exports"]:::pool
+    Export --> FullBackup
 ```
 
-The MSI's `MajorUpgrade` element is configured `Schedule="afterInstallInitialize"` — the old version is removed before the new one's payload is staged, so binaries do not collide.
+| Path | Priority | Contents |
+|------|----------|---------|
+| `mcos.config.json` | **High** | Operator config, LAN clients, pool definitions, active profile |
+| `logs\runtime\events.jsonl` | Medium | Persistent warn+ runtime events |
+| `logs\supervisor\events.jsonl` | Medium | Pool worker lifecycle history |
+| `logs\installer\` | Low | MSI/bootstrapper install history |
+| `exports\` | Low | Generated bundles (fully regenerable) |
+
+Full path: `%PUBLIC%\Documents\Master Control Orchestration Server\`
+
+---
+
+## Install
+
+### Interactive MSI install
+
+```powershell
+msiexec /i "MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi"
+```
+
+### Silent install with full logging
+
+```powershell
+msiexec /i "MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi" `
+    /qn `
+    /l*v "$env:TEMP\mcos-install-$(Get-Date -Format yyyyMMdd-HHmmss).log"
+```
+
+### Verify after install
+
+```powershell
+Get-Service MasterControlProgram | Format-List Name, Status, StartType
+Invoke-RestMethod http://127.0.0.1:7300/api/health
+Invoke-RestMethod http://127.0.0.1:7300/api/diagnostics/self-test |
+    Select-Object passed, failed
+# expect: passed=40, failed=0
+```
+
+The MSI installs with startup type `Automatic`. The service name `MasterControlProgram` is preserved across all upgrades.
+
+---
+
+## Repair
+
+If a binary is missing, a registry entry is corrupted, or a payload file was damaged:
+
+```powershell
+# Repair using the same or newer MSI — preserves config and state
+msiexec /fa "MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi"
+
+# Or via the bootstrapper
+& "C:\Program Files\Master Control Orchestration Server\MasterControlBootstrapper.exe" repair
+```
+
+`/fa` reinstalls all file payload, registry entries, and shortcuts unconditionally. `mcos.config.json` and the `logs\` tree under `%PUBLIC%\Documents\` are not touched.
+
+```powershell
+# Confirm after repair
+Invoke-RestMethod http://127.0.0.1:7300/api/diagnostics/self-test |
+    Select-Object passed, failed
+# expect: passed=40, failed=0
+```
+
+If self-test still reports failures after repair, see [Troubleshooting](Troubleshooting).
+
+---
+
+## Upgrade
+
+### Upgrade decision flow
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart TD
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+
+    Q1{"What is currently installed?"}:::core
+    Q1 -->|"alpha.N"| Q2{"Upgrading to?"}:::core
+    Q1 -->|"retail 0.X.Y"| Q3{"Newer retail?"}:::core
+
+    Q2 -->|"alpha.N+1 or rc.N"| DirectUpgrade["Direct MSI upgrade\nmsiexec /i new.msi /qn"]:::pool
+    Q2 -->|"retail 0.X.Y same patch"| WarnRetail["CAUTION: retail ProductVersion 0.X.Y.0\nis LOWER than alpha.N ProductVersion 0.X.Y.N\nWindows Installer will refuse\nUninstall alpha first or use 0.X.Y+1"]:::bad
+    Q2 -->|"0.X+1.0 or higher"| DirectUpgrade
+
+    Q3 -->|yes| DirectUpgrade
+    Q3 -->|no| NoUpgrade["Same or older — MSI will refuse\nno action needed"]:::bad
+```
+
+### MSI ProductVersion ordering (Windows Installer)
+
+| Semver tag | MSI ProductVersion | Upgrades over |
+|------------|-------------------|---------------|
+| `v0.11.0-alpha.1` | `0.11.0.1` | — (first in band) |
+| `v0.11.0-alpha.2` | `0.11.0.2` | alpha.1 |
+| `v0.11.0-rc.1` | `0.11.0.1` | — same ordinal as alpha.1, would conflict |
+| `v0.11.0` retail | `0.11.0.0` | Lower than all alpha — **will NOT upgrade over alpha** |
+| `v0.11.1` | `0.11.1.0` | All 0.11.0.x regardless of channel |
+
+> **Warning:** The retail `v0.11.0` MSI (ProductVersion `0.11.0.0`) has a lower Windows Installer version ordinal than any `v0.11.0-alpha.N` MSI (ProductVersion `0.11.0.N`). Installing retail `v0.11.0` over an installed alpha will be **refused** by Windows Installer's upgrade table. To move from alpha to retail cleanly, either uninstall the alpha first, or advance to `v0.11.1+` (ProductVersion `0.11.1.0`, unambiguously newer than all 0.11.0.x).
+
+> **Script note:** `installer\Build-Msi.ps1`'s `ConvertTo-MsiProductVersion` function currently only handles `rc.N` and retail suffixes. `alpha.N` and `beta.N` cause the script to throw. Alpha MSIs are produced by packaging as retail (`0.11.0`) and labeling the filename separately, or by using an `rc.N` tag to represent the alpha milestone.
+
+### Upgrade sequence
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+sequenceDiagram
+    participant Op as Operator
+    participant SCM as Windows SCM
+    participant MSI as Windows Installer
+    participant FS as Filesystem
+
+    Op->>SCM: Stop-Service MasterControlProgram
+    SCM-->>Op: Service stopped
+    Op->>MSI: msiexec /i new-version.msi /qn /l*v upgrade.log
+    MSI->>FS: Remove old binaries - MajorUpgrade
+    MSI->>FS: Install new payload
+    MSI->>SCM: Re-register service
+    MSI-->>Op: Install complete - service auto-starts
+    Op->>Op: Invoke-RestMethod .../api/diagnostics/self-test
+    Op->>Op: Verify passed=40 failed=0
+```
 
 ### What survives an upgrade
-- `mcos.json` (operator config)
-- `runtime/` (logs, state)
-- Operator-edited `governance-profile.json` if you edited it in place
-- Registered worker pools (persisted to `mcos.json`)
-- Windows Firewall rules (kept across upgrade — they reference the same exe path)
 
-### What gets refreshed
+- `mcos.config.json` (LAN clients, pool definitions, operator config)
+- `%PUBLIC%\Documents\Master Control Orchestration Server\logs\` (all log files)
+- `exports\` (generated bundles)
+- Windows Firewall rules
+
+### What gets replaced
+
 - All binaries under `C:\Program Files\Master Control Orchestration Server\`
-- The vendored Forsetti framework files
-- `share/MasterControlOrchestrationServer/web/` (browser dashboard assets)
-- `share/claude-plugins/mcos-control/` (the Claude Code plugin source)
-- `Register-McosControlPlugin.ps1` (the plugin registration helper)
-- Start Menu / Desktop shortcuts
-- VC++ runtime + Windows App SDK
+- Browser dashboard assets (`resources\web\`)
+- `share\claude-plugins\mcos-control\` plugin tree
+- Forsetti framework files
+- Start Menu and Desktop shortcuts
 
-### Claude Code plugin after upgrade
-
-The dashboard's **Claude Code Control** toggle (v0.6.1+) creates a directory junction by default — upgrades replace the install source in place, so Claude Code picks up the new bridge code on next launch with no operator action.
-
-If you registered the plugin manually with the helper script in copy mode (no `-Symlink`), re-run the helper after each upgrade to refresh the user-side copy:
+### Upgrade command
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File `
-  "C:\Program Files\Master Control Orchestration Server\Register-McosControlPlugin.ps1"
+# Stop service before upgrade to avoid collisions with running child processes
+Stop-Service MasterControlProgram
+
+# Silent upgrade with logging
+msiexec /i "MasterControlOrchestrationServer-vX.Y.Z-win-x64.msi" `
+    /qn `
+    /l*v "$env:TEMP\mcos-upgrade-$(Get-Date -Format yyyyMMdd-HHmmss).log"
+
+# Verify
+Get-Service MasterControlProgram | Format-List Status
+Invoke-RestMethod http://127.0.0.1:7300/api/health
+Invoke-RestMethod http://127.0.0.1:7300/api/diagnostics/self-test | Select-Object passed, failed
 ```
-
-Or just toggle the dashboard control off and back on after the upgrade — the off→on cycle drops a fresh junction.
-
-### What needs an explicit re-apply
-Nothing automatic — the MSI does not change firewall rules across upgrade, so the `MCOS *` rules from the previous install continue to point at the same `MasterControlServiceHost.exe` path. If you changed install directory between versions, run the firewall snippets again from [Windows Firewall and LAN Mode](Windows-Firewall-LAN-Mode).
 
 ---
 
-## Repair a broken installation
+## Backup
 
-If a binary is missing, a registry entry got nuked, or a payload file was corrupted:
+### Minimum viable backup (config only)
 
 ```powershell
-# Re-run the same MSI as a repair (preserves config + state)
-msiexec /fa "<path-to-the-same-or-newer-msi>"
+$ts   = Get-Date -Format yyyyMMdd-HHmmss
+$root = "$env:PUBLIC\Documents\Master Control Orchestration Server"
+$dest = "$env:USERPROFILE\Desktop\mcos-config-$ts.zip"
 
-# Confirm
-& "C:\Program Files\Master Control Orchestration Server\MasterControlBootstrapper.exe" preflight --json-output
+Compress-Archive -Path "$root\mcos.config.json" -DestinationPath $dest
+Write-Host "Config backup: $dest"
 ```
 
-`/fa` reinstalls all features unconditionally — file payload, registry, shortcuts, custom-action side effects. `mcos.json` and `runtime/` under `%ProgramData%` are not touched.
-
-If preflight still reports issues after a repair, see [Troubleshooting](Troubleshooting).
-
----
-
-## Back up configuration and state
-
-The minimal backup is just `mcos.json`. The full backup also includes runtime state, logs, the operator-edited governance profile, and any persisted pools.
+### Full backup (config + logs + exports)
 
 ```powershell
-$timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$root      = "$env:ProgramData\Master Control Orchestration Server"
-$dest      = "$env:USERPROFILE\Desktop\mcos-backup-$timestamp"
+$ts   = Get-Date -Format yyyyMMdd-HHmmss
+$root = "$env:PUBLIC\Documents\Master Control Orchestration Server"
+$dest = "$env:USERPROFILE\Desktop\mcos-full-$ts"
+
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-
-# Copy the whole ProgramData tree (config + runtime + governance)
 Copy-Item -Recurse -Path "$root\*" -Destination $dest
-
-Write-Host "Backup at: $dest"
-```
-
-If you want a portable archive:
-
-```powershell
 Compress-Archive -Path $dest -DestinationPath "$dest.zip"
-Write-Host "Archive: $dest.zip"
-```
-
-### What's in the backup
-| Path | Why it matters |
-|---|---|
-| `mcos.json` | All operator configuration, including persisted pools |
-| `runtime/events.jsonl` | Event log history |
-| `runtime/installation-state.json` | Bootstrapper install state |
-| Any operator-edited governance content | If you customized `governance-profile.json` in place |
-
-### Restore
-Stop the service, copy the backup files back into `%ProgramData%\Master Control Orchestration Server\`, restart the service.
-
-```powershell
-Stop-Service MasterControlOrchestrationServer
-Copy-Item -Recurse -Force "$dest\*" "$env:ProgramData\Master Control Orchestration Server\"
-Start-Service MasterControlOrchestrationServer
+Write-Host "Full backup: $dest.zip"
 ```
 
 ---
 
-## Add or remove the Start Menu / Desktop shortcuts
-
-The MSI offers both at install time. To change after install, the simplest way is to repair-install with a fresh choice:
+## Restore
 
 ```powershell
-# This will let you re-walk the McosOptionsDlg dialog
-msiexec /fa "<path-to-msi>"
+Stop-Service MasterControlProgram
+
+$root = "$env:PUBLIC\Documents\Master Control Orchestration Server"
+
+# From full backup archive
+Expand-Archive -Path "mcos-full-<ts>.zip" -DestinationPath $root -Force
+
+Start-Service MasterControlProgram
+
+# Verify
+Invoke-RestMethod http://127.0.0.1:7300/api/health
+Invoke-RestMethod http://127.0.0.1:7300/api/diagnostics/self-test | Select-Object passed, failed
 ```
-
-Or manually:
-
-```powershell
-# Add Desktop shortcut manually
-$desktop = [Environment]::GetFolderPath('Desktop')
-$shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut("$desktop\Master Control Orchestration Server.lnk")
-$shortcut.TargetPath  = "C:\Program Files\Master Control Orchestration Server\MasterControlOrchestrationServer.exe"
-$shortcut.WorkingDirectory = "C:\Program Files\Master Control Orchestration Server"
-$shortcut.Save()
-
-# Remove
-Remove-Item "$desktop\Master Control Orchestration Server.lnk" -Force
-```
-
-The shortcut targets the launcher (`MasterControlOrchestrationServer.exe`), which forwards to the WinUI shell.
 
 ---
 
 ## Uninstall
 
-### Standard uninstall (preserves config + state)
+### Standard uninstall (preserves config and logs)
+
 ```powershell
-# From an elevated PowerShell
-$product = Get-WmiObject -Class Win32_Product -Filter "Name = 'Master Control Orchestration Server'"
-if ($product) {
-    msiexec /uninstall $product.IdentifyingNumber /qn /l*v "$env:TEMP\mcos-uninstall.log"
-}
+msiexec /x "MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi" `
+    /qn `
+    /l*v "$env:TEMP\mcos-uninstall-$(Get-Date -Format yyyyMMdd-HHmmss).log"
 ```
 
-Or launch from **Settings → Apps → Master Control Orchestration Server → Uninstall**.
+Or from **Settings → Apps → Master Control Orchestration Server → Uninstall**.
 
-The MSI removes:
-- All binaries under `C:\Program Files\Master Control Orchestration Server\`
-- Start Menu entries
-- Desktop shortcut (if installed)
-- Windows service registration
-- Programs and Features entry
+The MSI removes all binaries, the Windows service registration, Start Menu entries, and the Programs and Features entry. It does **not** remove:
 
-The MSI does **not** remove:
-- `%ProgramData%\Master Control Orchestration Server\` (config + runtime + logs preserved)
+- `%PUBLIC%\Documents\Master Control Orchestration Server\` (config + logs preserved)
 - Windows Firewall rules
-- The MCPJungle binary if you placed it separately
 
-### Clean uninstall (removes config + firewall rules)
+### Clean uninstall (removes everything)
 
 ```powershell
 # Standard uninstall first
-$product = Get-WmiObject -Class Win32_Product -Filter "Name = 'Master Control Orchestration Server'"
-if ($product) { msiexec /uninstall $product.IdentifyingNumber /qn }
+msiexec /x "MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi" /qn
 
-# Remove ProgramData directory
-Remove-Item -Recurse -Force "$env:ProgramData\Master Control Orchestration Server" -ErrorAction SilentlyContinue
+# Remove persistent data
+$root = "$env:PUBLIC\Documents\Master Control Orchestration Server"
+Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 
 # Remove firewall rules
-Get-NetFirewallRule -DisplayName 'MCOS *' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+Get-NetFirewallRule -DisplayName 'MCOS *' -ErrorAction SilentlyContinue |
+    Remove-NetFirewallRule
 
 # Confirm
-Get-Service MasterControlOrchestrationServer -ErrorAction SilentlyContinue
+Get-Service MasterControlProgram -ErrorAction SilentlyContinue
+# expect: nothing returned (service removed)
 ```
 
-After a clean uninstall, the host has no MCOS state at all. Re-installing from the MSI gives a fresh `mcos.json` with default values.
+After a clean uninstall, re-installing from the MSI generates a fresh `mcos.config.json` with defaults: new `instanceId` UUID, no LAN clients, no pools beyond the baseline seed.
 
 ---
 
 ## Move MCOS to a new host
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart LR
-    classDef step fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-    A[1. Backup ProgramData on old host]:::step --> B[2. Standard uninstall on old host]:::step
-    B --> C[3. Install MSI on new host]:::step
-    C --> D[4. Stop service on new host]:::step
-    D --> E[5. Restore ProgramData backup]:::step
-    E --> F[6. Apply firewall snippets if needed]:::step
-    F --> G[7. Start service]:::step
-    G --> H[8. Run preflight]:::good
+    A["1. Full backup\non old host"]:::core
+    B["2. Standard uninstall\non old host"]:::core
+    C["3. Install MSI\non new host"]:::core
+    D["4. Stop service\non new host"]:::core
+    E["5. Restore backup\nto new host"]:::core
+    F["6. Apply firewall rules\nif ports changed"]:::core
+    G["7. Start service"]:::core
+    H["8. Verify self-test\npassed=40 failed=0"]:::pool
+
+    A --> B --> C --> D --> E --> F --> G --> H
 ```
 
-After step 8, AI clients on the LAN need to re-discover the new host. DNS-SD typically picks up the change in seconds; manually-configured clients need their `gatewayMcpUrl` updated to point at the new host's IP.
+After step 8, LAN-connected AI clients need to re-discover the new host. DNS-SD picks up the change within seconds for mDNS-capable clients. Manually configured clients need their `gatewayMcpUrl` updated to the new host's IP.
 
 ---
 
 ## Reset to factory defaults
 
+Use when a config change broke something and you want a clean slate rather than hunting the specific field.
+
 ```powershell
-Stop-Service MasterControlOrchestrationServer
+Stop-Service MasterControlProgram
 
-# Delete operator config (keep runtime/ for diagnostic history)
-Remove-Item "$env:ProgramData\Master Control Orchestration Server\mcos.json" -Force -ErrorAction SilentlyContinue
+# Remove only the config — keep logs for diagnostic history
+$root = "$env:PUBLIC\Documents\Master Control Orchestration Server"
+Remove-Item "$root\mcos.config.json" -Force -ErrorAction SilentlyContinue
 
-# Restart — MCOS regenerates mcos.json with default values from buildDefaultConfiguration
-Start-Service MasterControlOrchestrationServer
+# Restart — MCOS regenerates config with defaults
+Start-Service MasterControlProgram
 
-& "C:\Program Files\Master Control Orchestration Server\MasterControlBootstrapper.exe" preflight --json-output
+Invoke-RestMethod http://127.0.0.1:7300/api/diagnostics/self-test | Select-Object passed, failed
 ```
 
-Side effects:
-- New `instanceId` (UUID-backed) — DNS-SD instance label changes; LAN clients see a new host
-- All registered worker pools are gone (re-add via `POST /api/pools`)
-- All security flags reset (`allowOpenLanAccess=false`, etc.)
-
-If the goal is "fix a config that broke" rather than "wipe everything," prefer to fix the specific field in `mcos.json` and restart.
+Side effects of a factory reset: new `instanceId` (DNS-SD label changes), all LAN clients removed, all registered pools removed, all flags reset to defaults. The `FileBackedConfigurationService` re-seeds baseline catalog endpoints automatically.
 
 ---
 
-## Cross-references
+## Start Menu and Desktop shortcuts
 
-- **Update flow + acceptance harness** → [Operations](Operations)
-- **Release gate that protects published MSIs** → [Release Gate](Release-Gate)
-- **Configuration field reference** → [Configuration](Configuration)
-- **What the MSI installs** → [Packaging and Gateway Binary](Packaging-and-Gateway-Binary)
-- **Troubleshooting upgrade / repair failures** → [Troubleshooting](Troubleshooting)
+The MSI installs the following shortcuts:
+
+| Shortcut | Target | Location |
+|----------|--------|----------|
+| Master Control Dashboard | Opens `http://127.0.0.1:7300/` in default browser | Start Menu + Desktop |
+| Master Control Shell | `MasterControlShell.exe` | Start Menu + Desktop |
+| Master Control Logs | Opens `%PUBLIC%\Documents\Master Control Orchestration Server\logs\` in Explorer | Start Menu |
+
+Shortcuts are reinstalled by a Repair (`msiexec /fa`). They reference the install path directly — moving binaries without an MSI re-register breaks them.
+
+---
+
+## Related pages
+
+[Operations](Operations) · [Release-Gate](Release-Gate) · [Configuration](Configuration) · [Troubleshooting](Troubleshooting) · [Versions](Versions) · [Windows-Firewall-LAN-Mode](Windows-Firewall-LAN-Mode) · [Daily-Operations](Daily-Operations)

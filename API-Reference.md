@@ -1,112 +1,165 @@
-# Master Control Orchestration Server — API Reference
+# API Reference
 
-![base](https://img.shields.io/badge/base-http%3A%2F%2F%3Chost%3E%3A7300-00f6ff?style=flat-square)
-![identity](https://img.shields.io/badge/identity-X--MCOS--Client--Id-00aacc?style=flat-square)
-![format](https://img.shields.io/badge/format-JSON-5a00e8?style=flat-square)
-![source](https://img.shields.io/badge/source-MasterControlRuntime.cpp-1cf2c1?style=flat-square)
+> **Type:** Reference · **Audience:** Operators, AI clients, dashboard integrators · **Version:** `v0.11.0-alpha.1` · **Updated:** 2026-05-15
 
-The complete admin API. Every route is served by `MasterControlRuntime::handleHttpRequest`. The browser admin UI, the (deferred) WinUI shell, and external AI clients all consume the same routes — there is no second API.
+MCOS exposes two distinct HTTP surfaces from one process. The **Admin API** on port 7300 handles operator-facing management, dashboard polling, and AI-client management. The **MCP Gateway** on port 8080 is the MCP JSON-RPC endpoint LAN AI clients connect to. Both are served by `MasterControlServiceHost.exe` via the native HTTP.sys adapter. There is no separate process — one binary, one runtime, two ports.
+
+LAN trust is by design: `auth=none, trust=lan`. App-layer auth is deferred to the retail build. Do not propose adding auth to this alpha.
 
 ---
 
-## 1. Identity model in 30 seconds
+## Route hierarchy
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+mindmap
+  root((MCOS HTTP))
+    :7300 Admin API
+      /api/version
+      /api/health
+        /api/health/summary
+      /api/discovery
+      /api/clients
+        /{id}
+        /{id}/privileges
+        /{id}/enable
+        /{id}/disable
+      /api/pools
+        POST upsert
+        /{id}/drain
+        /{id}/scale
+        DELETE /{id}
+      /api/onboarding/{type}
+      /api/governance/bundles
+        /{platform}
+      /api/config GET+POST
+      /api/telemetry
+        /events
+        /heartbeat
+      /api/activity
+        /health
+      /api/events SSE
+      /api/runtime
+        /mcp-servers
+        /subagents
+        /subagent-groups
+      /api/diagnostics
+        /events
+        /summary
+        /self-test
+        /export
+        /clear 501
+    :8080 MCP Gateway
+      POST /mcp
+      GET /health
+```
+
+---
+
+## Surface overview
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart LR
-    classDef request fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef ok fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef warn fill:#1f1a08,stroke:#FFC857,color:#ffe0a0;
-    classDef bad fill:#1f0a0c,stroke:#FF6A80,color:#ffd0d4;
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
 
-    Req[Incoming request]:::request --> Header{X-MCOS-Client-Id<br/>present?}
-    Header -- no --> Operator[Operator-fallback context<br/>all privileges]:::ok
-    Header -- yes --> Lookup{Found in roster?}
-    Lookup -- no --> Operator
-    Lookup -- yes --> Enabled{Client enabled?}
-    Enabled -- no --> Reject[HTTP 403<br/>"LAN client is disabled"]:::bad
-    Enabled -- yes --> Real[Real client context<br/>privileges from record]:::ok
+    Browser["Browser or curl"]:::ext
+    Shell["WinUI Shell"]:::ext
+    AI["LAN AI Client"]:::ext
 
-    Real -- "next: privilege gate" --> Gate
-    Operator -- "next: privilege gate" --> Gate
-    Gate[Privilege check]:::request
+    Browser -->|"HTTP :7300"| Admin["Admin API :7300"]:::core
+    Shell -->|"HTTP :7300"| Admin
+    AI -->|"HTTP :7300"| Admin
+    AI -->|"MCP JSON-RPC :8080"| GW["MCP Gateway :8080"]:::pool
+
+    Admin --> HealthR["/api/version /api/health/*"]:::core
+    Admin --> CliR["/api/clients/*"]:::core
+    Admin --> PoolR["/api/pools/*"]:::core
+    Admin --> TelR["/api/telemetry/* /api/events SSE"]:::store
+    Admin --> DiagR["/api/diagnostics/*"]:::gov
+    Admin --> RunR["/api/runtime/*"]:::core
+
+    GW --> MCPPost["POST /mcp JSON-RPC"]:::pool
+    GW --> GWHealth["GET /health probe"]:::pool
 ```
-
-The header is case-insensitive (RFC 7230). A header naming a registered-but-disabled client is rejected before any handler runs — the only effective revocation lever.
-
-See [LAN Clients](LAN-Clients) for the full identification rules and [Architecture §2](Architecture#2-request-lifecycle) for the request lifecycle diagram.
 
 ---
 
-## 2. Read endpoints
+## 1. Identity and health
 
-These are open to any caller (operator-fallback context covers anonymous browsers and ad-hoc curl). They never mutate state.
+| Method | Path | Introduced | Status |
+|--------|------|------------|--------|
+| `GET` | `/api/version` | v0.1.0 | stable |
+| `GET` | `/api/health` | v0.1.0 | stable |
+| `GET` | `/api/health/summary` | v0.6.0 | stable |
 
-| Method | Route | Returns |
-| --- | --- | --- |
-| `GET` | `/api/health` | `{ status: "ok", time: "<rfc3339>" }` |
-| `GET` | `/api/dashboard` | Composite payload: telemetry, endpoints, sub-agent groups, governance, exports, install history, platform gateways, surface |
-| `GET` | `/api/config` | Current persisted `AppConfiguration` |
-| `GET` | `/api/exports` | Export inventory + handoff artifacts (includes per-client `lan-client-config:<id>` bundles for enabled clients) |
-| `GET` | `/api/forsetti/surface` | Forsetti surface model (navigation, toolbar, overlays) |
-| `GET` | `/api/forsetti/modules` | Module catalog with active / protected status |
-| `GET` | `/api/install/history` | Install + import execution history |
-| `GET` | `/api/beacon` | LAN beacon advertisement payload |
-| `GET` | `/api/activity?since={id}` | Activity ring events newer than `id` |
-| `GET` | `/api/environment-hints` | Reserved (returns `{}`) |
-| `GET` | `/api/readiness` | Setup-wizard readiness snapshot |
-
-### Activity event shape
+### Response — `GET /api/version`
 
 ```json
 {
-  "highWaterMarkId": "1742",
-  "events": [
-    {
-      "id": "1742",
-      "kind": "lan-client-privileges-changed",
-      "timestampUtc": "2026-04-25T17:42:13.812Z",
-      "actor": "operator",
-      "method": "",
-      "target": "claude-code-jdaley-wks",
-      "statusCode": 0,
-      "latencyMs": 0,
-      "message": "Updated privileges for LAN client claude-code-jdaley-wks",
-      "detail": ""
-    }
-  ]
+  "version": "0.11.0-alpha.1",
+  "commit": "94cad65",
+  "buildTime": "2026-05-15T00:00:00Z"
 }
 ```
 
-The ring buffer holds the last **512** events with monotonically-increasing IDs. The browser dashboard polls every 5 seconds.
+### Response — `GET /api/health`
+
+```json
+{ "status": "ok", "time": "2026-05-15T12:34:56Z", "version": "0.11.0-alpha.1" }
+```
+
+### Response — `GET /api/health/summary`
+
+```json
+{
+  "status": "ok",
+  "pools": { "total": 32, "darkOrQuarantined": 0 },
+  "gateway": { "state": "running", "health": "healthy" },
+  "uptime": "PT4H32M"
+}
+```
+
+`gateway.health` is `"healthy"` when the HTTP.sys adapter is bound and the pool catalog has been primed. `"unknown"` means the adapter probe failed — see [Troubleshooting §5](Troubleshooting).
 
 ---
 
-## 3. LAN Client identity (Phase 3 + 4)
+## 2. LAN discovery
 
-| Method | Route | Privilege | CLU action | Purpose |
-| --- | --- | --- | --- | --- |
-| `GET` | `/api/clients` | none | none | List the LAN client roster |
-| `GET` | `/api/clients/{id}` | none | none | Single-client lookup |
-| `POST` | `/api/clients` | `canManageClients` | `ClientRegister` | Register or update a client |
-| `POST` | `/api/clients/{id}/disable` | `canManageClients` | `ClientRevoke` | Soft-disable (preserves record + sets `disabledAtUtc`) |
-| `POST` | `/api/clients/{id}/enable` | `canManageClients` | `ClientRegister` | Re-enable a previously disabled client |
-| `DELETE` | `/api/clients/{id}` | `canManageClients` | `ClientRevoke` | Remove from roster |
-| `POST` | `/api/clients/{id}/privileges` | `canManageClients` | `ClientPrivilegeChange` | Replace the privilege struct atomically |
-| `POST` | `/api/clients/{id}/autonomous-mode` | `canManageClients` | `ClientAutonomousModeChange` | Toggle autonomous mode (CLU-C009 gates enable) |
+| Method | Path | Introduced | Status |
+|--------|------|------------|--------|
+| `GET` | `/api/discovery` | v0.3.0 | stable |
 
-### Body — `POST /api/clients`
+Returns the `DiscoveryDocument` that is also broadcast via DNS-SD and the UDP beacon. Clients that cannot use mDNS can poll this route directly after finding the host IP via out-of-band means.
 
 ```json
 {
-  "clientId": "claude-code-jdaley-wks",
-  "displayName": "Claude Code on Jdaley workstation",
-  "clientType": "claude_code",
-  "hostName": "PC-GAMING-R7-58",
-  "networkAddress": "192.168.1.42"
+  "instanceId": "mcos-host-abc123",
+  "instanceName": "Master Control on PC-GAMING-R7-58",
+  "adminUrl": "http://192.168.1.10:7300",
+  "gatewayMcpUrl": "http://192.168.1.10:8080/mcp",
+  "onboardingUrl": "http://192.168.1.10:7300/api/onboarding",
+  "auth": "none",
+  "trust": "lan",
+  "protocolVersion": "1.0"
 }
 ```
 
-`clientId` is required and must not be blank. `displayName` is required. The other fields are informational. The server lower-case-normalizes `clientId`.
+---
+
+## 3. LAN client management
+
+| Method | Path | Introduced | Status | Notes |
+|--------|------|------------|--------|-------|
+| `GET` | `/api/clients` | v0.5.0 | stable | Roster with presence + privilege data |
+| `GET` | `/api/clients/{id}` | v0.5.0 | stable | Single-client record |
+| `POST` | `/api/clients/{id}/privileges` | v0.5.0 | stable | Atomic full replace; `droppedKeys` on unknowns (v0.10.17) |
+| `POST` | `/api/clients/{id}/enable` | v0.5.0 | stable | Re-enable a disabled client |
+| `POST` | `/api/clients/{id}/disable` | v0.5.0 | stable | Soft-disable; sets `disabledAtUtc` |
 
 ### Body — `POST /api/clients/{id}/privileges`
 
@@ -124,310 +177,288 @@ The ring buffer holds the last **512** events with monotonically-increasing IDs.
 }
 ```
 
-The privilege endpoint replaces the entire struct atomically — fields you omit default to `false`. For partial updates, read the current privileges via `GET /api/clients/{id}`, edit, then post the result back.
-
-### Body — `POST /api/clients/{id}/autonomous-mode`
+This call replaces the entire privilege struct. Omitted flags default to `false`. For partial updates: GET the current record, mutate the field, POST the full struct back. Unknown top-level keys are not rejected — they are returned in `droppedKeys` as an additive diagnostic field (v0.10.20).
 
 ```json
-{ "enabled": true }
+{ "succeeded": true, "summary": "Privileges updated.", "droppedKeys": ["legacyFlag"] }
 ```
-
-Disabling is always allowed. Enabling requires posture-fine + `aiAutonomyEnabled = true` (CLU-C009).
 
 ---
 
-## 4. Client Config Bundle (Phase 5)
+## 4. Pool management
 
-| Method | Route | Privilege | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/clients/{id}/config` | none | Issue the [Client Config Bundle](Client-Config-Bundle) |
+| Method | Path | Introduced | Status | Notes |
+|--------|------|------------|--------|-------|
+| `GET` | `/api/pools` | v0.6.0 | stable | All 32 pools |
+| `POST` | `/api/pools` | v0.6.0 | stable | Upsert pool definition; `droppedKeys` on unknowns (v0.10.17) |
+| `POST` | `/api/pools/{id}/drain` | v0.7.0 | stable | Gracefully drain all active leases |
+| `POST` | `/api/pools/{id}/scale` | v0.7.0 | stable | Scale to `minInstances` immediately |
+| `DELETE` | `/api/pools/{id}` | v0.7.0 | stable | Remove pool and all instances |
 
-Returns the full schemaVersion-1.0 bundle. Surfaces in `GET /api/exports` as `lan-client-config:<clientId>` for enabled clients.
+### Body — `POST /api/pools` (abbreviated)
+
+```json
+{
+  "poolId": "my-mcp-pool",
+  "kind": "mcp-server",
+  "logicalMcpUrl": "http://localhost:19000/mcp",
+  "template": {
+    "transport": "streamable_http",
+    "executablePath": "C:\\tools\\my-server.exe",
+    "arguments": [],
+    "environment": { "MY_VAR": "value" },
+    "workingDirectory": ""
+  },
+  "scalePolicy": {
+    "minInstances": 1,
+    "maxInstances": 4,
+    "maxActiveLeasesPerInstance": 8
+  }
+}
+```
+
+`template.environment` is honored as of v0.10.21. Prior versions silently passed `nullptr` for `lpEnvironment`, ignoring the block.
+
+---
+
+## 5. Onboarding profiles
+
+| Method | Path | Introduced | Status |
+|--------|------|------------|--------|
+| `GET` | `/api/onboarding/{type}` | v0.4.0 | stable |
+
+`{type}` values: `chatgpt`, `claude-code`, `codex`, `grok`, `generic`.
+
+Returns manual setup instructions, copyable config snippets, verification steps, and caveats for that client type. Claude Code clients can also receive this via the `mcos-control` plugin's `mcos_get_onboarding_profile` tool.
+
+---
+
+## 6. Governance bundles
+
+| Method | Path | Introduced | Status |
+|--------|------|------------|--------|
+| `GET` | `/api/governance/bundles` | v0.5.0 | stable |
+| `GET` | `/api/governance/bundles/{platform}` | v0.5.0 | stable |
+
+`{platform}` values: `windows`, `macos`, `ios`. Each bundle carries Forsetti version, CLU schema version, sha256 checksum, and generated timestamp.
+
+---
+
+## 7. Configuration
+
+| Method | Path | Introduced | Status |
+|--------|------|------------|--------|
+| `GET` | `/api/config` | v0.1.0 | stable |
+| `POST` | `/api/config` | v0.1.0 | stable |
+
+> **Full-document replace semantics:** `POST /api/config` replaces the entire `AppConfiguration` document. Omitting any top-level key (`activeProfile`, `mcpGateway`, etc.) wipes it. Always `GET` the current document, mutate only what you need, and `POST` the complete document back. See [Configuration](Configuration).
+
+`FileBackedConfigurationService` re-seeds `activeProfile.identity` and missing baseline catalog endpoints if the on-disk config has been wiped (v0.10.x self-heal).
+
+---
+
+## 8. Telemetry
+
+| Method | Path | Introduced | Status | Notes |
+|--------|------|------------|--------|-------|
+| `GET` | `/api/telemetry/events` | v0.8.0 | stable | Alias-aware query params (v0.10.15) |
+| `POST` | `/api/telemetry/heartbeat` | v0.8.0 | stable | `droppedKeys` on unknowns (v0.10.17) |
+
+**Alias-aware `?max=` (v0.10.15):** also accepts `?limit=`, `?count=`, `?n=`, `?top=`. Default 100 events, capped at ring size 512. All aliases are boundary-anchored — `?xmax=` does not match.
+
+### `TelemetryEvent` shape
+
+```json
+{
+  "capturedAtUtc": "2026-05-15T08:42:13.812Z",
+  "component": "supervisor",
+  "severity": "warn",
+  "event": "pool_worker_restart",
+  "message": "Worker process exited unexpectedly, restarting (attempt 2/3)",
+  "data": { "poolId": "nexus", "pid": 14432, "exitCode": 1 }
+}
+```
+
+Severity values: `info`, `warn`, `error`, `critical`. Events at `warn` or higher persist to `runtime\events.jsonl` (v0.10.21+). `info` stays in-memory only.
+
+**Unavailable sentinel:** `-1.0` means "metric not reported by this client." Never `0.0`. The dashboard's `formatMetric()` renders it as `unavailable`. This contract applies to all `ClientHeartbeat` and `WorkerTelemetry` numeric fields.
+
+---
+
+## 9. Activity ring and SSE
+
+| Method | Path | Introduced | Status | Notes |
+|--------|------|------------|--------|-------|
+| `GET` | `/api/activity` | v0.8.0 | stable | Ring snapshot |
+| `GET` | `/api/activity/health` | v0.8.0 | stable | Ring health metadata |
+| `GET` | `/api/events` | v0.8.0 | stable | SSE stream; `Last-Event-ID` + `?since=` resume (v0.10.16) |
+
+### SSE `Last-Event-ID` resume (v0.10.16)
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 sequenceDiagram
-    participant Op as Operator
-    participant MCOS
-    participant Agent as AI Agent
+    participant C as SSE Consumer
+    participant S as /api/events
 
-    Op->>MCOS: GET /api/clients/alpha/config
-    MCOS-->>Op: 200 schemaVersion-1.0 bundle
-    Op-)Agent: Hand bundle to host
-    Agent->>Agent: read identification.value<br/>= "alpha"
-    Agent->>MCOS: GET /api/client/mcp-servers<br/>X-MCOS-Client-Id: alpha
-    MCOS-->>Agent: 200 [shared catalog]
+    C->>S: GET /api/events
+    S-->>C: id: 100 data: event A
+    S-->>C: id: 101 data: event B
+    Note over C: Connection drops
+    C->>S: GET /api/events Last-Event-ID: 101
+    S-->>C: id: 102 data: event C
+    Note over C: Or use query param alias
+    C->>S: GET /api/events?since=101
+    S-->>C: id: 102 data: event C
 ```
+
+The server emits `id:` on every activity frame. Dashboard snapshot events are not part of the resumable sequence and carry no `id:`.
 
 ---
 
-## 5. Shared fabric reads (Phase 6)
+## 10. Runtime inventory
 
-Open to any identified LAN client and to the operator-fallback context. **Use is never gated** — these routes always return the full catalog.
+| Method | Path | Introduced | Status | Notes |
+|--------|------|------------|--------|-------|
+| `GET` | `/api/runtime/mcp-servers` | v0.10.0 | stable | All registered MCP server endpoints |
+| `GET` | `/api/runtime/subagents` | v0.10.0 | stable | All registered sub-agent endpoints |
+| `GET` | `/api/runtime/subagent-groups` | v0.10.20 | stable | Sub-agent group metadata |
 
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/client/mcp-servers` | All non-template MCP server endpoints |
-| `GET` | `/api/client/sub-agents` | All non-template sub-agent endpoints |
-| `GET` | `/api/client/activity` | Full activity ring snapshot |
-| `GET` | `/api/client/governance/profile` | Read-only governance summary (authority, framework, doctrine, posture, rules) |
-| `POST` | `/api/client/governance/decisions` | CLU pre-check (Phase 6 stub: HTTP 202 with `outcome: "deferred"`) |
-| `POST` | `/api/client/heartbeat` | Update `lastSeenUtc` for the resolved client |
-
-### Body — `POST /api/client/governance/decisions`
-
-```json
-{
-  "action": "mcp_server_remove",
-  "targetId": "shared-tool"
-}
-```
-
-Phase 6 stub returns:
-
-```json
-{
-  "outcome": "deferred",
-  "actor": "alpha",
-  "message": "CLU pre-check is stubbed in Phase 6. Mutation routes apply privilege gates today; richer governance decisions land in Phase 7."
-}
-```
-
-Future work expands this to Allow / Block / RequiresOperatorApproval pre-checks.
-
-### Heartbeat response
-
-```json
-{
-  "succeeded": true,
-  "clientId": "claude-code-jdaley-wks",
-  "isOperatorFallback": false
-}
-```
-
-`isOperatorFallback: true` warns the agent that its identity wasn't recognized.
+Current inventory: 32 pools (25 MCP + 7 sub-agents), 126 tools. Sub-agents: architect, forge, nexus, recon, scribe, sentinel, watchtower.
 
 ---
 
-## 6. Runtime inventory mutation (Phase 6)
+## 11. Diagnostics (PHASE-14 Slice A — v0.11.0)
 
-All routes refresh inventory **asynchronously** so admin calls return immediately.
+Five routes added in `v0.11.0`. Slices B–E (MCP plugin tools, WinUI panel, browser tab, `SqliteDiagnosticsStore`) are deferred to v0.11.x.
 
-| Method | Route | Privilege | CLU action | Notes |
-| --- | --- | --- | --- | --- |
-| `POST` | `/api/runtime/mcp-servers` | `canCreateMcpServers` (new id) **or** `canModifyMcpServers` (existing) | `McpServerCreate` / `McpServerModify` | Autonomous-mode bypasses Create privilege+CLU |
-| `POST` | `/api/runtime/mcp-servers/remove` | `canRemoveMcpServers` | `McpServerRemove` | |
-| `POST` | `/api/runtime/subagents` | `canCreateSubAgents` (new id) **or** `canModifySubAgents` (existing) | `SubAgentCreate` / `SubAgentModify` | Autonomous-mode bypasses Create |
-| `POST` | `/api/runtime/subagents/remove` | `canRemoveSubAgents` | `SubAgentRemove` | |
-| `POST` | `/api/runtime/subagent-groups` | `canModifySubAgents` | none | Organizational metadata |
-| `POST` | `/api/runtime/subagent-groups/remove` | `canModifySubAgents` | none | |
+| Method | Path | Status | Notes |
+|--------|------|--------|-------|
+| `GET` | `/api/diagnostics/events` | alpha-stable | `?max=`, `?severity=`, `?source=` filters |
+| `GET` | `/api/diagnostics/summary` | alpha-stable | `totalEvents` + `bySeverity` + `byComponent` + `latest5` |
+| `GET` | `/api/diagnostics/self-test` | alpha-stable | 40-row boot self-test; currently `passed=40, failed=0` |
+| `GET` | `/api/diagnostics/export` | alpha-stable | `?format=markdown` or `?format=json`; markdown caps each severity section at 50 events |
+| `POST` | `/api/diagnostics/clear` | 501 deferred | Honest stub; functional clear lands in Slice E |
 
-### Body — `POST /api/runtime/mcp-servers`
+### Query params — `GET /api/diagnostics/events`
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `max` | int | Max events to return (default 100) |
+| `severity` | string | Filter: `info`, `warn`, `error`, `critical` |
+| `source` | string | Filter by component name: `runtime`, `supervisor`, `installer`, `shell` |
+
+### Response — `GET /api/diagnostics/self-test`
 
 ```json
 {
-  "id": "shared-tool",
-  "displayName": "Shared Tool",
-  "host": "127.0.0.1",
-  "port": 9000,
-  "protocol": "http",
-  "kind": "mcp_server",
-  "routePath": "/",
-  "specialization": "",
-  "userDefined": true
+  "passed": 40,
+  "failed": 0,
+  "rows": [
+    { "category": "http_endpoint", "name": "admin_port_7300", "result": "pass", "message": "" },
+    { "category": "gateway", "name": "gateway_adapter_running", "result": "pass", "message": "" }
+  ]
 }
 ```
 
-### Privilege denial response (HTTP 403)
+Self-test categories: `http_endpoint`, `gateway`, `pool_handshake`, `sub_agent`, `telemetry`, `process`.
+
+### Response — `POST /api/diagnostics/clear` (501)
 
 ```json
 {
   "succeeded": false,
-  "errorMessage": "Required privilege missing: canCreateMcpServers.",
-  "actor": "claude-code-jdaley-wks",
-  "privilege": "canCreateMcpServers"
+  "errorMessage": "Diagnostics clear is not yet implemented. Functional clear-with-retention lands in PHASE-14 Slice E.",
+  "httpStatus": 501
 }
 ```
 
-### CLU block response (HTTP 403)
+### Aggregation logic
+
+The diagnostics aggregator walks per-component `events.jsonl` files (plus their `.1.jsonl` rotated siblings) under `%PUBLIC%\Documents\Master Control Orchestration Server\logs\`. It reads from disk on each query. At current event volumes (~50–200 events across components) this is microsecond-class. At higher volumes, Slice E's `SqliteDiagnosticsStore` will add an in-memory ring.
+
+> **Alpha caveat:** The diagnostic store is in-memory in v0.11.0-alpha.1. A service restart clears accumulated state. `SqliteDiagnosticsStore` + persistence + retention land in Slice E.
+
+---
+
+## 12. MCP Gateway — port 8080
+
+| Method | Path | Status | Notes |
+|--------|------|--------|-------|
+| `POST` | `/mcp` | stable | MCP JSON-RPC — `tools/list`, `tools/call`, `resources/list`, etc. |
+| `GET` | `/health` | stable | Gateway adapter health probe |
+
+The only shipping substrate is `NativeHttpSysGatewayAdapter` (HTTP.sys). MCPJungle is retired (ADR-003). The gateway serves 126 tools across 32 pools.
 
 ```json
 {
-  "succeeded": false,
-  "outcome": "block",
-  "errorMessage": "CLU blocked catalog mutation while runtime posture is blocked.",
-  "ruleId": "CLU-C008",
-  "blockingFindings": ["..."],
-  "posture": "blocked",
-  "actor": "claude-code-jdaley-wks"
-}
-```
-
-### CLU deferral response (HTTP 202)
-
-```json
-{
-  "succeeded": true,
-  "outcome": "requires_operator_approval",
-  "deferredActionId": "deferred-1",
-  "ruleId": "CLU-C010",
-  "message": "Governance policy edits require operator approval.",
-  "actor": "operator"
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "tools": [
+      { "name": "architect__design_review", "description": "...", "inputSchema": { "type": "object" } }
+    ]
+  }
 }
 ```
 
 ---
 
-## 7. Governance and CLU (Phase 7)
-
-| Method | Route | Privilege | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/clu` | none | Full governance snapshot |
-| `GET` | `/api/clu/tools` | none | Published governance tool descriptors |
-| `GET` | `/api/clu/apple-operations` | none | Apple job queue + history |
-| `POST` | `/api/clu/execute` | none | Execute a governance tool |
-| `POST` | `/api/clu/apple-operations/cancel` | none | Cancel a queued Apple operation |
-| `GET` | `/api/clu/approvals` | none | List deferred actions (pending + decided) |
-| `POST` | `/api/clu/approvals/{id}/approve` | `canChangeGovernancePolicy` | Approve and apply |
-| `POST` | `/api/clu/approvals/{id}/reject` | `canChangeGovernancePolicy` | Reject with optional `{ reason }` |
-
-See [Governance](Governance) for the full action enum, outcome semantics, and rule catalog.
-
----
-
-## 8. Configuration mutation
-
-| Method | Route | Privilege | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/api/config` | none on loopback | Apply full configuration |
-| `POST` | `/api/forsetti/modules/state` | `canManageModules` | Enable / disable / remove a Forsetti module |
-
-Posture-affecting changes to `/api/config` require an `X-Confirm-Unsafe: 1` header.
-
-### Body — `POST /api/forsetti/modules/state`
-
-```json
-{
-  "moduleId": "com.mastercontrol.lan-client-access",
-  "action": "enable"
-}
-```
-
-Valid actions: `enable`, `disable`, `remove`. Protected modules refuse `disable` / `remove`.
-
----
-
-## 9. Platform services
-
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/platform-services` | Combined gateway + governance + host inventory |
-| `GET` | `/api/platform-services/gateways` | Platform gateway summary |
-| `GET` | `/api/platform-services/governance` | Platform governance lane summary |
-| `GET` | `/api/platform-services/apple-hosts` | Registered Apple remote hosts + readiness |
-| `POST` | `/api/platform-services/apple-hosts` | Add or update an Apple host |
-| `POST` | `/api/platform-services/apple-hosts/remove` | Remove an Apple host |
-| `GET` | `/api/platform-services/config/{platform}` | Platform-specific client configuration |
-| `GET` | `/mcp/gateway/{platform}` | Gateway document for `windows` / `macos` / `ios` |
-| `GET` | `/mcp/governance/{platform}` | Governance document |
-| `POST` | `/mcp/governance/{platform}` | Execute a platform governance tool call |
-
----
-
-## 10. Install and import
-
-| Method | Route | Privilege | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/api/install/package` | `canManageModules` | Import or deploy a package artifact |
-| `POST` | `/api/install/repo` | `canManageModules` | Import from a Git or bootstrap repository |
-| `POST` | `/api/install/zip` | `canManageModules` | Import from a zip bundle |
-
-Remote sources additionally pass through CLU `RemoteInstall` enforcement (resource preflight + posture check).
-
----
-
-## 11. Status code reference
+## 13. HTTP status codes
 
 | Code | When |
-| --- | --- |
-| `200 OK` | Mutation succeeded; read returned data |
-| `202 Accepted` | CLU outcome `RequiresOperatorApproval`; mutation staged in approval queue |
-| `400 Bad Request` | Invalid JSON body or input validation failure |
-| `403 Forbidden` | Privilege missing, CLU `Block`, or disabled-client header |
-| `404 Not Found` | Unknown id, route, or resource |
-| `409 Conflict` | (Reserved — not currently emitted by any route) |
-| `500 Internal Server Error` | Unhandled exception (the body still carries an `errorMessage`) |
+|------|------|
+| `200 OK` | Read succeeded or mutation applied |
+| `400 Bad Request` | Invalid JSON or input validation failure |
+| `403 Forbidden` | Client disabled, privilege missing, or CLU block |
+| `404 Not Found` | Unknown route, id, or resource |
+| `501 Not Implemented` | Honest stub — `POST /api/diagnostics/clear` only |
+| `500 Internal Server Error` | Unhandled exception; body carries `errorMessage` |
 
 ---
 
-## 12. Operation result envelope
+## 14. Operation result envelope
 
 Every mutating route returns a uniform `OperationResult`:
 
 ```json
 {
   "succeeded": true,
-  "summary": "LAN client privileges updated.",
+  "summary": "Pool updated.",
   "errorMessage": "",
-  "warnings": []
+  "warnings": [],
+  "droppedKeys": []
 }
 ```
 
-On failure, `succeeded` is `false` and `errorMessage` is populated. CLU and privilege-gate errors carry additional fields (`actor`, `privilege`, `outcome`, `ruleId`, `blockingFindings`, `posture`) shown earlier in this document.
+Routes with `droppedKeys` behavior (v0.10.17 / v0.10.20): `POST /api/clients/{id}/privileges`, `POST /api/pools`, `POST /api/telemetry/heartbeat`, `POST /api/runtime/mcp-servers`, `POST /api/runtime/subagents`, `POST /api/runtime/subagent-groups`.
 
 ---
 
-## 13. End-to-end curl walkthrough
+## 15. Quick-reference PowerShell session
 
-```bash
-HOST=http://127.0.0.1:7300
+```powershell
+$base = "http://127.0.0.1:7300"
 
-# === Operator setup ===
-# Register two LAN clients
-curl -X POST $HOST/api/clients \
-  -d '{"clientId":"alpha","displayName":"Alpha","clientType":"claude_code"}'
-curl -X POST $HOST/api/clients \
-  -d '{"clientId":"bravo","displayName":"Bravo","clientType":"codex"}'
+# Identity
+Invoke-RestMethod "$base/api/version"
+Invoke-RestMethod "$base/api/health/summary"
 
-# Grant alpha create + modify on MCP servers
-curl -X POST $HOST/api/clients/alpha/privileges \
-  -d '{"canCreateMcpServers":true,"canModifyMcpServers":true}'
+# Diagnostics
+Invoke-RestMethod "$base/api/diagnostics/self-test" | Select-Object passed, failed
+Invoke-RestMethod "$base/api/diagnostics/events?severity=warn&max=20" | ConvertTo-Json -Depth 4
+Invoke-RestMethod "$base/api/diagnostics/export?format=markdown" | Out-File diagnostics.md
 
-# Enable global AI autonomy then alpha's autonomous mode
-curl $HOST/api/config | jq '.aiAutonomyEnabled = true' > config.json
-curl -X POST $HOST/api/config -H "X-Confirm-Unsafe: 1" --data-binary @config.json
-curl -X POST $HOST/api/clients/alpha/autonomous-mode -d '{"enabled":true}'
+# Pools
+Invoke-RestMethod "$base/api/pools" | ConvertTo-Json -Depth 3
+(Invoke-RestMethod "$base/api/pools").Count     # expect 32
 
-# Issue config bundles
-curl $HOST/api/clients/alpha/config > lan-client-alpha.json
-curl $HOST/api/clients/bravo/config > lan-client-bravo.json
-
-# === Agent flows ===
-# alpha creates a shared MCP server
-curl -X POST -H "X-MCOS-Client-Id: alpha" $HOST/api/runtime/mcp-servers \
-  -d '{"id":"shared-tool","displayName":"Shared Tool","host":"127.0.0.1","port":9000,"protocol":"http","kind":"mcp_server"}'
-
-# bravo discovers it (use is universal)
-curl -H "X-MCOS-Client-Id: bravo" $HOST/api/client/mcp-servers
-
-# bravo tries to modify it — denied
-curl -X POST -H "X-MCOS-Client-Id: bravo" $HOST/api/runtime/mcp-servers \
-  -d '{"id":"shared-tool","displayName":"Hijacked","host":"127.0.0.1","port":9001,"protocol":"http","kind":"mcp_server"}'
-# → 403 + "privilege": "canModifyMcpServers"
-
-# === Operator audit ===
-curl "$HOST/api/activity?since=0" | jq '.events[] | {kind, actor, target}'
-curl $HOST/api/clu/approvals
+# Live SSE stream (requires curl; PowerShell cannot natively stream SSE)
+# curl -N http://127.0.0.1:7300/api/events
 ```
 
-The full 13-step verification scenario lives in [`plans/PROOF-OF-WORKING/11-lan-client-end-to-end.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/plans/PROOF-OF-WORKING/11-lan-client-end-to-end.md).
-
 ---
 
-## See also
+## Related pages
 
-- [LAN Clients](LAN-Clients) — identity model
-- [Privileges](Privileges) — the nine flags
-- [Client Config Bundle](Client-Config-Bundle) — bundle field reference
-- [Governance](Governance) — CLU enforcement + approval queue
-- [Architecture](Architecture) — request lifecycle diagram
-- [Remote Client](Remote-Client) — onboarding from another machine
+[Architecture](Architecture) · [Telemetry-and-Activity](Telemetry-and-Activity) · [Worker-Pools](Worker-Pools) · [Gateway](Gateway) · [Configuration](Configuration) · [Privileges](Privileges) · [Daily-Operations](Daily-Operations) · [Troubleshooting](Troubleshooting)

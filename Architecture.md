@@ -1,409 +1,374 @@
 # Architecture
 
-![governing](https://img.shields.io/badge/governing-ADR--002-5a00e8?style=flat-square)
-![layer](https://img.shields.io/badge/layer-C%2B%2B20%20%E2%80%A2%20WinUI%203%20%E2%80%A2%20vanilla%20JS-00f6ff?style=flat-square)
-![phases](https://img.shields.io/badge/realignment-12%2F12%20phases-00aacc?style=flat-square)
-![modules](https://img.shields.io/badge/Forsetti%20modules-16-1cf2c1?style=flat-square)
+> **Type:** Reference · **Audience:** Anyone changing structure, adding a phase, or debugging why a layer behaves the way it does.
 
-Canonical map of how MCOS is structured. When in doubt, the source files referenced here are ground truth — every assertion on this page points to a real header, route, or test.
-
-The architecture target is the **gateway-first MCP host** declared in [ADR-002](ADR-002-gateway-first-mcp-realignment) and locked at the substrate level by [ADR-003](ADR-003-mcp-gateway-substrate-decision). The original [ADR-001 LAN client identity model](ADR-001-lan-client-control-plane) survives as the operator surface that coexists with the AI-client gateway surface.
+MCOS is a Windows-native C++20 LAN MCP Gateway host. This page is the durable, diagrammatic map of how the layers fit together. For *why* each layer is shaped this way, see [Architecture Decisions](Architecture-Decisions) and the three ADRs.
 
 ---
 
-## 1. Two surfaces, one host
-
-MCOS is a single Windows service hosting two logically distinct surfaces.
+## System view
 
 ```mermaid
-flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef sub fill:#0a1018,stroke:#5A00E8,color:#8CB7C4;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-
-    subgraph AIClients[AI clients on the LAN]
-        AC1[Claude Code, Codex,<br/>Grok, ChatGPT, generic MCP]
-    end
-
-    subgraph Operator[Operator]
-        OP1[Browser dashboard<br/>+ WinUI shell]
-    end
-
-    subgraph Host[Master Control Orchestration Server <br/>single Windows service]
-        AIClientSurface[AI-client surface<br/>auth=none, trust=lan]:::accent
-        OperatorSurface[Operator surface<br/>LAN-trusted with privilege gates]:::accent
-    end
-
-    AIClients -->|"MCP Gateway URL<br/>(advertised via DNS-SD)"| AIClientSurface
-    Operator -->|"Admin API + dashboard<br/>(per-client privilege gates)"| OperatorSurface
-
-    AIClientSurface -.-> AIClientSurface_Note[/no app-layer auth /<br/>trust at network layer/]:::sub
-    OperatorSurface -.-> OperatorSurface_Note[/X-MCOS-Client-Id middleware /<br/>nine-flag privilege model/]:::sub
-```
-
-The AI-client surface is gateway-first (PHASE-02 onward). The operator surface preserves the ADR-001 LAN client identity model with `X-MCOS-Client-Id` and per-client privileges. Network firewall scoping (`Profile=Private,Domain`) is the load-bearing trust control on both surfaces.
-
----
-
-## 2. Runtime topology
-
-```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart TB
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef sub fill:#0a1018,stroke:#5A00E8,color:#8CB7C4;
-    classDef client fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
 
-    subgraph LANClients[LAN AI clients on remote hosts]
-        ClaudeCode[/Claude Code on host A/]:::client
-        Codex[/Codex on host B/]:::client
-        Other[/Generic MCP on host C/]:::client
+    subgraph ExtClient[LAN AI clients - off-host]
+        direction LR
+        CC[Claude Code]:::ext
+        CX[Codex]:::ext
+        GR[Grok]:::ext
+        CG[ChatGPT]:::ext
+        GN[Generic MCP]:::ext
     end
 
-    subgraph Surfaces[Operator surfaces on the host]
-        Browser[Browser dashboard<br/>resources/web/]:::accent
-        Shell[WinUI 3 shell<br/>src/MasterControlShell/]:::accent
+    subgraph OperatorSurface[Operator surfaces - on-host + LAN-peer]
+        WS[WinUI Shell - native app]:::core
+        BD[Browser Dashboard - Tron-themed]:::core
     end
 
-    subgraph Host[Host process]
-        Service[[MasterControlServiceHost.exe<br/>Windows service entry point]]:::accent
-        Runtime[(MasterControlRuntime<br/>shared in-process core)]:::accent
-    end
-
-    subgraph Services[Runtime services]
+    subgraph MCOS[MasterControlServiceHost.exe]
         direction TB
-        Disc[DiscoveryService<br/>Win32 DnsServiceRegister]:::accent
-        Beacon[BeaconService<br/>UDP discovery doc broadcast]:::accent
-        Onboard[OnboardingProfileService]:::accent
-        Gov[GovernanceBundleService]:::accent
-        Sup[WorkerSupervisor<br/>Job Object containment]:::accent
-        Lease[LeaseRouter<br/>sticky / least-loaded]:::accent
-        Tel[TelemetryAggregator]:::accent
-        Adapter[(McpJungleGatewayAdapter<br/>or future native gateway)]:::good
-        Pools[(Managed Endpoint Pools)]:::good
+
+        subgraph Front[Front door]
+            DISC[LAN Discovery<br/>DnsServiceRegister + UDP beacon]:::core
+            GW[MCP Gateway<br/>NativeHttpSysGatewayAdapter<br/>0.0.0.0:8080/mcp]:::core
+            ADM[Admin HTTP<br/>0.0.0.0:7300/api/*]:::core
+        end
+
+        subgraph Plane[Control plane]
+            OB[Onboarding<br/>per-client profile generator]:::core
+            GOV[Governance<br/>CLU bundle distributor]:::gov
+            PRIV[Privilege<br/>per-client capability map]:::gov
+            CFG[Configuration<br/>FileBackedConfigurationService]:::store
+        end
+
+        subgraph Workers[Worker management]
+            SUP[Worker Supervisor<br/>CreateProcessW + Job Objects]:::core
+            LR[Lease Router<br/>sticky + least-loaded]:::core
+            POOL[(Managed Endpoint Pools<br/>25 MCP + 7 sub-agents)]:::pool
+        end
+
+        subgraph Obs[Observability]
+            TEL[Telemetry Aggregator]:::core
+            DIAG[Diagnostics<br/>jsonl persistence + rotation]:::core
+            RING[Activity Ring<br/>in-memory 512]:::store
+        end
     end
 
-    subgraph External[External processes supervised under Job Objects]
-        Jungle[(MCPJungle binary<br/>operator-installed)]:::sub
-        Workers[(MCP server / sub-agent<br/>backend instances)]:::sub
-    end
+    ExtClient -->|DNS-SD| DISC
+    ExtClient -->|HTTP MCP| GW
+    ExtClient -.->|first connect| OB
+    ExtClient -.->|on demand| GOV
 
-    LANClients -->|"MCP requests (HTTP /mcp)"| Adapter
-    LANClients -.->|"DNS-SD discovery"| Disc
-    LANClients -.->|"GET /.well-known/mcos.json"| Disc
-    LANClients -.->|"GET /api/onboarding/{type}"| Onboard
-    LANClients -.->|"GET /api/governance/bundles/{platform}"| Gov
+    OperatorSurface -->|REST + SSE| ADM
+    ADM --> CFG
+    ADM --> TEL
+    ADM --> DIAG
 
-    Browser --> Service
-    Shell --> Service
-    Service --> Runtime
-    Runtime --> Disc
-    Runtime --> Beacon
-    Runtime --> Onboard
-    Runtime --> Gov
-    Runtime --> Sup
-    Runtime --> Lease
-    Runtime --> Tel
-    Runtime --> Adapter
-    Adapter ==>|"supervises"| Jungle
-    Sup ==>|"spawns + supervises"| Workers
-    Adapter -->|"registers logical pools"| Sup
-    Lease -->|"route requests to"| Pools
-    Sup -->|"manages"| Pools
-    Pools -.->|"heartbeats"| Tel
+    GW --> LR
+    LR --> SUP
+    SUP --> POOL
+    POOL -.->|stdio JSON-RPC| SUP
+    POOL -.->|heartbeats| TEL
+    SUP -.->|severity >= warn| DIAG
+    TEL --> RING
+    DIAG -.->|read on /api/diagnostics/*| ADM
 ```
 
----
+**Read this as five concentric rings:**
 
-## 3. The eleven required terms
-
-ADR-002 §1 fixes the vocabulary. Use these terms exactly throughout the codebase, the docs, and operator communication:
-
-| Term | Meaning | Lives in |
-|---|---|---|
-| **MCP Gateway** | The single MCOS-advertised MCP endpoint AI clients connect to | `IMcpGateway` / `McpJungleGatewayAdapter` |
-| **LAN Discovery Service** | DNS-SD + UDP beacon advertising the gateway URL | `DiscoveryService` |
-| **Client Onboarding Profile** | Per-client-type config bundle MCOS hands out at first connect | `IOnboardingProfileService` + `/api/onboarding/{clientType}` |
-| **Governance Bundle** | Forsetti + agentic-coding instructions per platform | `IGovernanceBundleService` + `/api/governance/bundles/{platform}` |
-| **Managed Endpoint Pool** | A group of MCP-server or sub-agent instances under one supervisor | `ManagedEndpointPool` |
-| **Endpoint Instance** | A single supervised backend in a pool | `EndpointInstance` |
-| **Endpoint Lease** | One client-to-instance binding | `EndpointLease` |
-| **Worker Supervisor** | Spawns and reaps pool instances under Windows Job Objects | `WorkerSupervisor` |
-| **Lease Router** | Selects an instance per request (sticky or least-loaded) | `LeaseRouter` |
-| **Telemetry Aggregator** | Events ring + client roster + gateway traffic snapshot | `TelemetryAggregator` |
-| **(IMcpGateway adapter)** | The replaceable C++ interface that abstracts the gateway substrate | `IMcpGateway` |
-
-If a doc or code path uses a different term for any of these, that is a drift to flag.
+1. **External LAN AI clients** never touch a backend worker directly. They connect to *one* advertised gateway URL.
+2. **Front door** — discovery (so clients can find MCOS), gateway (so they have one endpoint), admin HTTP (so the operator can drive everything).
+3. **Control plane** — onboarding profiles, governance bundles, privileges, and the on-disk configuration.
+4. **Workers** — the supervisor + router + the pool catalog. Pools are stable logical endpoints; the actual processes spawn and die behind the lease router.
+5. **Observability** — telemetry aggregator (live numbers), diagnostics (jsonl persistence with size-based rotation), activity ring (in-memory recent events).
 
 ---
 
-## 4. Layered architecture
+## Process topology
 
 ```mermaid
-flowchart TB
-    classDef A fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef B fill:#0a1018,stroke:#5A00E8,color:#A8DCFF,stroke-width:2px;
-    classDef C fill:#031a14,stroke:#1cf2c1,color:#a8efe0,stroke-width:2px;
-    classDef D fill:#1a0f00,stroke:#FFA500,color:#FFE6BF,stroke-width:2px;
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8'}}}%%
+flowchart LR
+    classDef host fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef svc fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef worker fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef ui fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
 
-    subgraph L1[Layer 1 - Surfaces]
-      direction LR
-      DashboardL1[Browser dashboard<br/>11 destinations]:::A
-      ShellL1[WinUI shell<br/>+ Settings panel]:::A
-      AdminAPI[Admin API<br/>JSON over HTTP]:::A
-      AIClientAPI[AI-client gateway HTTP<br/>+ DNS-SD]:::A
+    subgraph SCM[Service Control Manager]
+        SVC[MasterControlProgram service]:::svc
     end
 
-    subgraph L2[Layer 2 - Coordination services]
-      direction LR
-      DiscSvc[Discovery]:::B
-      OnboardSvc[Onboarding profiles]:::B
-      GovSvc[Governance bundles]:::B
-      LeaseSvc[Lease router]:::B
-      TelSvc[Telemetry aggregator]:::B
+    subgraph Process[MasterControlServiceHost.exe]
+        RT[MasterControlRuntime<br/>HTTP.sys listener<br/>+ pool supervisor]:::host
     end
 
-    subgraph L3[Layer 3 - Supervision and substrate]
-      direction LR
-      Supervisor[Worker Supervisor]:::C
-      GatewayAdapter[IMcpGateway adapter]:::C
-      JobObj[Windows Job Objects]:::D
+    subgraph JobObject[Win32 Job Object - worker tree]
+        W1[mcp-server-sqlite-npx.cmd]:::worker
+        W2[mcp-server-filesystem]:::worker
+        W3[mcp-server-memory]:::worker
+        W4[architect sub-agent]:::worker
+        W5[...32 pools total]:::worker
     end
 
-    subgraph L4[Layer 4 - External processes]
-      direction LR
-      JungleBin[MCPJungle binary<br/>operator-installed]:::D
-      Backends[Backend MCP servers and sub-agents<br/>spawned by supervisor]:::D
+    subgraph UI[WinUI Shell - MasterControlShell.exe]
+        SH[App + section controls<br/>+ Tron telemetry deck]:::ui
     end
 
-    L1 --> L2
-    L2 --> L3
-    L3 --> L4
+    subgraph Browser[Any LAN browser]
+        WEB[Browser dashboard<br/>resources/web/]:::ui
+    end
+
+    SCM --> SVC
+    SVC --> Process
+    Process --> JobObject
+    SH -.->|REST + SSE| RT
+    WEB -.->|REST + SSE| RT
 ```
 
+**Key isolation property:** all worker processes are spawned with `CreateProcessW` and assigned to a single Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When the service stops, every worker dies atomically — no leaked stdio bridges, no zombie pool members. See [Worker Pools § Process supervision](Worker-Pools).
+
 ---
 
-## 5. Request flow — AI client first connect
+## HTTP surface map
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant Client as AI client
-    participant DNS as DNS-SD on the LAN
-    participant Disc as DiscoveryService
-    participant Onboard as OnboardingProfileService
-    participant Gateway as IMcpGateway
-    participant Pool as Managed pool
-    participant Lease as LeaseRouter
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8'}}}%%
+flowchart LR
+    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef admin fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef gw fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-    Client->>DNS: Browse _mcos._tcp.local
-    DNS-->>Client: PTR -> mcos-<instance>
-    Client->>Disc: GET /.well-known/mcos.json
-    Disc-->>Client: DiscoveryDocument (gateway URL, governance URL,<br/>onboarding paths, auth=none, trust=lan)
-    Client->>Onboard: GET /api/onboarding/{clientType}
-    Onboard-->>Client: OnboardingProfile<br/>(config snippet + manual instructions)
+    EXT[LAN AI clients]:::ext
+    OP[Operator + dashboard]:::admin
+    GW8080[MCP Gateway<br/>0.0.0.0:8080/mcp]:::gw
+    ADM7300[Admin HTTP<br/>0.0.0.0:7300]:::admin
 
-    note over Client: Apply config snippet
+    EXT -->|POST tools/list, tools/call| GW8080
+    OP -->|GET / POST| ADM7300
 
-    Client->>Gateway: MCP request (POST /mcp)
-    Gateway->>Lease: acquireLease(poolId, sessionId, stateful)
-    Lease->>Lease: 1 sticky lookup<br/>2 least-loaded ready<br/>3 scale-out if at saturation<br/>4 fail honestly
-    Lease->>Pool: bind lease to instance N
-    Lease-->>Gateway: EndpointLease(active)
-    Gateway->>Pool: forward MCP request to instance N
-    Pool-->>Gateway: response
-    Gateway-->>Client: response
+    GW8080 --- ADM7300
+
+    subgraph Routes[Admin routes - partial]
+        direction TB
+        R1["/api/version, /api/health, /api/health/summary"]
+        R2["/api/clients, /api/pools, /api/onboarding/<type>"]
+        R3["/api/telemetry/events, /api/activity"]
+        R4["/api/governance/bundles/<platform>"]
+        R5["/api/discovery"]
+        R6["/api/diagnostics/events?max=&severity=&source=<br/>/api/diagnostics/summary<br/>/api/diagnostics/self-test<br/>/api/diagnostics/export?format=markdown|json<br/>/api/diagnostics/clear -> 501"]
+        R7["/api/events (SSE, Last-Event-ID resume)"]
+    end
+
+    ADM7300 --> Routes
 ```
 
-The lease router's four-step selection rule is locked in PHASE-07 and FORBIDDEN-CONTRACT §2.4. Hot-migration of stateful streams is forbidden — once a session has a lease, it sticks.
+The diagnostics route group (R6) is new in `v0.11.0` (PHASE-14 Slice A). Full route table in [API Reference](API-Reference).
 
 ---
 
-## 6. Endpoint instance lifecycle
-
-The seven states from PHASE-06.
+## Pool lifecycle (state machine)
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8'}}}%%
 stateDiagram-v2
-    [*] --> Configured: pool registered
-    Configured --> Starting: scale-up trigger or operator action
-    Starting --> Ready: probe says healthy
-    Starting --> Failed: spawn / probe failure
-    Ready --> Busy: lease acquired
-    Busy --> Ready: lease released
-    Ready --> Draining: drainPool()
-    Busy --> Draining: drainPool()
-    Draining --> Stopped: lease count = 0
-    Failed --> Stopped: terminal
-    Ready --> Stopped: shutdownAll()
-    Busy --> Stopped: shutdownAll()
-    Stopped --> [*]
+    direction LR
+    [*] --> Provisioning: pool seeded
+    Provisioning --> Starting: CreateProcessW success
+    Starting --> Ready: stdio_handshake healthProbe pass
+    Ready --> Draining: operator drain
+    Ready --> Quarantined: 3+ consecutive crashes
+    Ready --> Stopping: service shutdown / pool remove
+    Draining --> Stopping: no active lease
+    Quarantined --> Provisioning: backoff window expired
+    Quarantined --> Stopping: pool removed
+    Stopping --> [*]
 ```
 
-Implementation: `EndpointInstanceState` enum in `include/MasterControl/MasterControlModels.h`. Test pinning: `testEndpointInstanceStateAllSevenLifecycleStates` in `tests/MasterControlOrchestrationServerTests.cpp`.
+Every transition emits a `TelemetryEvent` with severity matching the destination state (`info` for normal progress, `warn` for draining, `error` for quarantine, `critical` for repeated quarantine cycles). Severity-`warn`-or-higher events persist to `events.jsonl` (v0.10.21+); `info` stays in-memory-only to keep the disk-write rate low.
 
 ---
 
-## 7. Honest telemetry
-
-ADR-002 §9 forbids fabricated telemetry. Every numeric metric in `ClientHeartbeat` and `WorkerTelemetry` defaults to `-1.0` ("unavailable"); `0.0` is reserved for genuine "idle" readings (PDH-direct host metrics only).
+## Lease routing decision
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8'}}}%%
+flowchart TD
+    classDef decision fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef terminal fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+
+    Req[Incoming MCP request]:::decision
+    HasSession{Session-affinity hint?}:::decision
+    Existing[Route to existing instance]:::terminal
+    Ready{Ready instances available?}:::decision
+    LeastLoaded[Award lease to least-loaded ready instance]:::terminal
+    UnderSat{Pool >= scalePolicy.maxInstances?}:::decision
+    Spawn[Spawn new same-type instance<br/>under saturation]:::terminal
+    Saturated[Return 503 with retry-after]:::bad
+
+    Req --> HasSession
+    HasSession -->|yes, instance still Ready| Existing
+    HasSession -->|no, or stale| Ready
+    Ready -->|yes| LeastLoaded
+    Ready -->|no| UnderSat
+    UnderSat -->|no| Spawn
+    UnderSat -->|yes| Saturated
+```
+
+Sticky sessions preserve stateful MCP servers (e.g. a long-running sqlite handle) on their original instance; new stateless sessions fan out across the least-loaded ready instances. See [Worker Pools § Lease routing](Worker-Pools).
+
+---
+
+## Telemetry + diagnostics flow
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8'}}}%%
 flowchart LR
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0a0a,stroke:#ff7a90,color:#ffd2d8;
-    classDef neutral fill:#0a1018,stroke:#5A00E8,color:#A8DCFF;
+    classDef src fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef agg fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+    classDef out fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-    subgraph Source[Source of metric]
-        ClientReports[Client heartbeat]:::neutral
-        WorkerProbe[Worker probe]:::neutral
-        PDH[PDH host counters]:::neutral
-    end
+    SUP[Worker Supervisor]:::src
+    LR[Lease Router]:::src
+    GW[MCP Gateway]:::src
+    BOOT[Boot self-test]:::src
+    SUB[Sub-agents]:::src
 
-    subgraph Default[Default value if unreported]
-        Sentinel[-1.0 unavailable]:::good
-        IdleZero[0.0 genuine idle]:::good
-        Fabricated[Fake number]:::bad
-    end
+    TEL[TelemetryAggregator<br/>recordEvent + sampler]:::agg
+    RING[Activity Ring<br/>in-memory 512 events]:::store
+    JSONL[(events.jsonl<br/>per-component<br/>50MB rotation)]:::store
+    TJSONL[(telemetry.jsonl<br/>per-component<br/>50MB rotation)]:::store
 
-    ClientReports -->|"missing field?"| Sentinel
-    WorkerProbe -->|"probe never ran?"| Sentinel
-    PDH -->|"directly measured"| IdleZero
+    AGG[DiagnosticsAggregator<br/>walks all components]:::agg
 
-    Fabricated -.->|"forbidden"| X[FORBIDDEN-CONTRACT 4.1 / 4.2 / 4.3 / 8.1]:::bad
+    HTTP["/api/diagnostics/events<br/>summary / self-test / export"]:::out
+    SHELL[WinUI Shell + browser dashboard]:::out
+
+    SUP --> TEL
+    LR --> TEL
+    GW --> TEL
+    BOOT --> TEL
+    SUB --> TEL
+
+    TEL --> RING
+    TEL -->|severity >= warn| JSONL
+    TEL -->|sampler tick| TJSONL
+
+    RING --> HTTP
+    AGG --> HTTP
+    JSONL --> AGG
+
+    HTTP --> SHELL
 ```
 
-The dashboard's `formatMetric()` helper (in `resources/web/app.js`) renders `-1.0` as the literal string `unavailable`, never as `0%`. The same rule applies to the WinUI shell. FORBIDDEN-CONTRACT §8.1 enforces.
+Two persistence files per component, both capped at ~50 MB live + ~50 MB rotated (`.1.jsonl`). `events.jsonl` carries severity-`warn`-or-higher diagnostic events; `telemetry.jsonl` carries the dashboard-snapshot sampler stream. Rotation pattern: live → `<name>.rotating` → replaces `.1`. Failure mode: rotation aborts cleanly without losing the prior `.1`. See [Telemetry & Activity](Telemetry-and-Activity) for the persistence schema.
 
 ---
 
-## 8. The 12 phases of the realignment
-
-ADR-002 was delivered in 12 explicitly labeled phases. Every phase has its own file in `handoff/realignment/` plus a completion report.
+## Module boundaries (Forsetti)
 
 ```mermaid
-gantt
-    title MCOS Realignment Program (PHASE-00..PHASE-11)
-    dateFormat  YYYY-MM-DD
-    axisFormat  %m-%d
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8'}}}%%
+flowchart TB
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef plat fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-    section Foundation
-    PHASE-00 Repo baseline + ADR-002       :done, p0, 2026-04-30, 1d
-    PHASE-01 Provider-era removal          :done, p1, after p0, 1d
+    subgraph Forsetti[vendor/forsetti - vendored framework]
+        FC[ForsettiCore]:::plat
+        FP[ForsettiPlatform]:::plat
+    end
 
-    section Gateway plus discovery
-    PHASE-02 MCP Gateway spike (MCPJungle) :done, p2, after p1, 1d
-    PHASE-03 Bonjour LAN discovery         :done, p3, after p2, 1d
+    subgraph MCOSCore[MCOS Core-facing modules]
+        APP[MasterControlApp]:::core
+        MOD[MasterControlModules]:::core
+        SH[MasterControlShell]:::core
+        SHHOST[MasterControlServiceHost]:::core
+        BS[MasterControlBootstrapper]:::core
+        BTW[MasterControlBaselineToolsWorker]:::core
+    end
 
-    section Onboarding plus governance
-    PHASE-04 Onboarding profiles           :done, p4, after p3, 1d
-    PHASE-05 CLU/Forsetti governance bundles :done, p5, after p4, 1d
+    Forsetti --> MCOSCore
 
-    section Worker fabric
-    PHASE-06 Managed worker pools          :done, p6, after p5, 1d
-    PHASE-07 Autoscaling + lease routing   :done, p7, after p6, 1d
-    PHASE-08 Real-time telemetry           :done, p8, after p7, 1d
+    GOV1[CLU governance bundles]:::gov
+    GOV2[Forsetti manifest checksums]:::gov
 
-    section UI and release
-    PHASE-09 Tron dashboard realignment    :done, p9, after p8, 1d
-    PHASE-10 Windows hardening, CI, MSI    :done, p10, after p9, 1d
-    PHASE-11 Native gateway evaluation     :done, p11, after p10, 1d
+    MCOSCore --> GOV1
+    MCOSCore --> GOV2
 ```
 
-Each phase ended with a written completion report. See [Versions](Versions) for the full timeline + commit SHAs.
+**Forsetti compliance is mandatory every phase.** Vendored framework code under `vendor/forsetti/` is never modified by MCOS work. Module manifest boundaries are preserved. `scripts\check-mastercontrol-forsetti.ps1` runs as a release-gate check. See [Governance](Governance) for CLU + Forsetti distribution semantics, and the `.claude/rules/20-forsetti-clu-governance.md` rule file in the main repo for enforcement.
 
 ---
 
-## 9. Source layout
+## Persistent file layout
 
-| Directory | Purpose |
+```text
+%PUBLIC%\Documents\Master Control Orchestration Server\
+├── LOG-LOCATION.txt                    [pointer to per-component dirs]
+└── logs\
+    ├── installer\
+    │   ├── LOG-LOCATION.txt
+    │   ├── events.jsonl                [<= 50 MB; install-time events]
+    │   └── events.jsonl.1              [previous rotation]
+    ├── runtime\
+    │   ├── LOG-LOCATION.txt
+    │   ├── events.jsonl                [<= 50 MB; sev >= warn + boot self-test]
+    │   ├── events.jsonl.1
+    │   ├── telemetry.jsonl             [<= 50 MB; dashboard sampler]
+    │   └── telemetry.jsonl.1
+    ├── supervisor\
+    │   ├── LOG-LOCATION.txt
+    │   ├── events.jsonl                [per-pool worker spawn / crash / reject]
+    │   └── events.jsonl.1
+    └── shell\
+        ├── LOG-LOCATION.txt
+        └── events.jsonl                [WinUI Shell lifecycle + interactions]
+
+C:\Program Files\Master Control Orchestration Server\
+├── MasterControlServiceHost.exe        [the Windows service]
+├── MasterControlShell.exe              [WinUI 3 operator UI]
+├── MasterControlBootstrapper.exe       [preflight / repair CLI]
+├── MasterControlOrchestrationServerSetup.exe
+├── mcos-baseline-tools-worker.exe      [in-process baseline-tools MCP worker]
+├── share\MasterControlOrchestrationServer\
+│   ├── web\                            [browser dashboard assets]
+│   ├── ForsettiManifests\
+│   └── profiles\                       [onboarding profile templates]
+└── share\claude-plugins\mcos-control\  [Claude Code plugin: commands + skills + MCP bridge]
+```
+
+See [Maintenance](Maintenance) for backup / restore semantics, and [Troubleshooting § Where are the logs](Troubleshooting) for log triage.
+
+---
+
+## Where each thing lives in the source
+
+| Concept | Source files |
 |---|---|
-| `include/MasterControl/` | Public C++ headers — interfaces and models |
-| `src/MasterControlApp/` | Runtime core: `MasterControlRuntime`, `McpGatewayAdapters`, `MasterControlModels`, `MasterControlDefaults` |
-| `src/MasterControlBootstrapper/` | Setup / install / preflight logic invoked by the MSI |
-| `src/MasterControlServiceHost/` | Windows service host (`--console` mode for dev) |
-| `src/MasterControlShell/` | WinUI 3 desktop shell |
-| `src/MasterControlModules/` | Forsetti module registrations |
-| `resources/web/` | Browser dashboard (HTML + vanilla JS + CSS) |
-| `resources/clu/` | CLU governance profile JSON |
-| `resources/icons/` | App icon set + MSI banner / dialog bitmaps |
-| `installer/` | WiX v5 source for the MSI |
-| `scripts/` | Build, package, sync, compliance, deployment scripts |
-| `Forsetti-Framework-Windows-main/` | Vendored Forsetti framework — sealed by ADR-002 §11 |
-| `tests/` | C++ tests (`MasterControlOrchestrationServerTests.cpp`) |
-| `docs/wiki/` | Operator-facing documentation (mirror of the GitHub wiki) |
-| `docs/implementation/` | Internal architecture, schemas, drift inventory, FORBIDDEN-CONTRACT |
-| `handoff/realignment/` | Phase manifests + phase files + completion reports |
+| HTTP route handlers | `src/MasterControlApp/MasterControlRuntime.cpp::handleHttpRequest` |
+| Gateway substrate | `src/MasterControlApp/McpGatewayAdapters.cpp` |
+| Supervisor + Job Objects | `MasterControlRuntime.cpp::startInstanceLocked` |
+| Telemetry aggregator | `MasterControlRuntime.cpp::TelemetryAggregator::recordEvent` |
+| Persistent diagnostics | `include/MasterControl/MasterControlDiagnostics.h` |
+| Diagnostics aggregator (v0.11.0) | `include/MasterControl/DiagnosticsAggregator.h` |
+| Query-param alias parser (v0.10.15) | `include/MasterControl/QueryParamParse.h` |
+| POST body strictness (v0.10.17) | `include/MasterControl/JsonStrictness.h` |
+| WinUI Shell | `src/MasterControlShell/` |
+| Browser dashboard | `resources/web/{index.html,app.js,styles.css}` |
+| Onboarding profile templates | `handoff/realignment/templates/onboarding-profile.*.template.json` |
+| Build / package pipeline | `scripts/Package-MasterControlOrchestrationServer.ps1` + `installer/Build-Msi.ps1` |
+| WiX sources | `installer/MasterControlOrchestrationServer.wxs` + `installer/Fragments/*.wxs` |
 
 ---
 
-## 10. Build pipeline
+## Related pages
 
-```mermaid
-flowchart LR
-    classDef step fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef gate fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-
-    A[VERSION.json bump]:::step
-    A --> B[Sync README badges + vcpkg.json]:::step
-    B --> C[cmake --preset release]:::step
-    C --> D[cmake --build build/release --config Release]:::step
-    D --> E[ctest --test-dir build/release]:::gate
-    E --> F[Forsetti compliance script]:::gate
-    F --> G[mcos-contracts grep audit]:::gate
-    G --> H[Package-MasterControlOrchestrationServer.ps1]:::step
-    H --> I[Build-Msi.ps1 via WiX v5]:::step
-    I --> J[MSI artifact + bootstrapper preflight]:::gate
-    J --> K[Tag + GitHub Release via release.yml]:::gate
-```
-
-The same pipeline runs in CI via `.github/workflows/windows-build-test-package.yml`. Releases gate on a successful same-SHA gate run; see [Release Gate](Release-Gate).
-
----
-
-## 11. Configuration
-
-`mcos.json` lives at `%ProgramData%\Master Control Orchestration Server\mcos.json` after install. Operators edit it directly or via the WinUI Settings panel. Key fields:
-
-```json
-{
-  "instanceId": "mcos-<uuid>",
-  "instanceName": "Master Control Orchestration Server",
-  "bindAddress": "0.0.0.0",
-  "browserPort": 7300,
-  "beaconPort": 7301,
-  "beaconEnabled": true,
-  "mcpGateway": {
-    "type": "mcpjungle",
-    "enabled": false,
-    "binaryPath": "",
-    "listenHost": "0.0.0.0",
-    "listenPort": 8080,
-    "mcpPath": "/mcp",
-    "healthPath": "/health",
-    "mode": "lan-trusted"
-  },
-  "security": { "allowOpenLanAccess": false },
-  "resourcePolicy": {
-    "cpuAllocationPercent": 50,
-    "memoryAllocationPercent": 50,
-    "bandwidthAllocationPercent": 100,
-    "storageAllocationPercent": 50
-  }
-}
-```
-
-Default values come from `buildDefaultConfiguration()` in `src/MasterControlApp/MasterControlDefaults.cpp`. The schema is documented in `docs/implementation/`.
-
----
-
-## 12. Cross-references
-
-- **Decisions** → [Architecture Decisions](Architecture-Decisions)
-- **Gateway substrate** → [Gateway](Gateway)
-- **Pools and leases** → [Worker Pools](Worker-Pools)
-- **Discovery wire format** → [LAN Discovery](LAN-Discovery)
-- **Telemetry surface** → [Telemetry and Activity](Telemetry-and-Activity)
-- **HTTP routes** → [API Reference](API-Reference)
-- **Dashboard tour** → [Dashboard](Dashboard)
-- **Operator surface (ADR-001)** → [LAN Clients](LAN-Clients), [Privileges](Privileges), [Client Config Bundle](Client-Config-Bundle)
+[Architecture Decisions](Architecture-Decisions) · [ADR-001](ADR-001-lan-client-control-plane) · [ADR-002](ADR-002-gateway-first-mcp-realignment) · [ADR-003](ADR-003-mcp-gateway-substrate-decision) · [Gateway](Gateway) · [Worker Pools](Worker-Pools) · [LAN Discovery](LAN-Discovery) · [Telemetry & Activity](Telemetry-and-Activity) · [API Reference](API-Reference) · [Versions](Versions)

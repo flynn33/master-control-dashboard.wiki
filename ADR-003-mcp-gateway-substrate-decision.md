@@ -1,79 +1,179 @@
-## ADR-003 - MCP Gateway Substrate: Keep MCPJungle for v0.6.x
+# ADR-003 — MCP Gateway Substrate Decision
 
-- Status: Accepted
-- Date: 2026-05-02
-- Deciders: Product owner, engineering
-- Builds on: [ADR-002 - Gateway-first MCP realignment](ADR-002-gateway-first-mcp-realignment.md) §2 (replaceable gateway adapter), §11 (vendoring rules)
-- Related: [docs/implementation/PHASE-11-NATIVE-GATEWAY-EVALUATION.md](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/implementation/PHASE-11-NATIVE-GATEWAY-EVALUATION.md), [handoff/realignment/PHASE-11-native-gateway-option.md](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/../handoff/realignment/PHASE-11-native-gateway-option.md), [handoff/realignment/PHASE-11-completion-report.md](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/../handoff/realignment/PHASE-11-completion-report.md), [handoff/realignment/PHASE-02-completion-report.md](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/../handoff/realignment/PHASE-02-completion-report.md)
+> **Type:** ADR · **Audience:** Anyone changing the gateway adapter, evaluating a future substrate, or reading why no external gateway binary is involved.
+>
+> **Status:** Accepted · **Date:** 2026-05-02 · **Builds on:** [ADR-002](ADR-002-gateway-first-mcp-realignment) §2 and §11 · **Supersedes:** the original "keep MCPJungle for v0.6.x" interim decision (same ADR, revised at v0.9.0 when PHASE-12 shipped)
 
-### Context
+---
 
-ADR-002 §2 chose MCPJungle as the first MCP gateway substrate behind a replaceable `IMcpGateway` adapter. ADR-002 §11 also forbade vendoring third-party code into MCOS, so MCPJungle was integrated as a supervised external child process (PHASE-02), never as in-tree source. The realignment manifest reserved PHASE-11 for the question this ADR answers: **after the spike (PHASE-02) and the operational layers built on top of it (PHASE-03 through PHASE-10), should MCOS keep MCPJungle, or replace it with a native HTTP.sys-backed gateway implemented inside MCOS?**
+## Context
 
-Two facts shape the decision:
+ADR-002 §2 established the `IMcpGateway` adapter abstraction and deferred the substrate choice to PHASE-11. It noted that the adapter exists precisely so that decision does not break clients. PHASE-11 was the evaluation phase; it produced a decision matrix, native gateway requirements, migration plan, and operational limitations report.
 
-1. **The adapter abstraction is doing its job.** PHASE-02 landed `IMcpGateway` plus `McpJungleGatewayAdapter` plus `FakeMcpGatewayAdapter`. PHASE-06 added the worker pool layer that registers logical pools with whatever adapter is in place. PHASE-08 added the telemetry surface that probes the adapter without depending on which substrate it wraps. PHASE-09 wired the dashboard to those probes. Every phase since PHASE-02 has been substrate-agnostic by construction. Either substrate can satisfy the entire stack.
-2. **Operational evidence we would need to justify a native rebuild does not exist.** The dev environment never spawned a real MCPJungle binary (the supervised-mock fallback handled its absence honestly). We have architectural review, not measurements. The honest-evidence rule from ADR-002 §10 ("Do not claim runtime behavior unless it was tested or directly proven") cuts both ways — it forbids claiming MCPJungle is good enough *and* forbids claiming the native rebuild is necessary. What we have is a small, well-pinned adapter layer and an outstanding question.
+Two facts shaped the evaluation:
 
-The full evaluation memo (`docs/implementation/PHASE-11-NATIVE-GATEWAY-EVALUATION.md`) carries the decision matrix, native gateway requirements, migration plan, operational limitations report, and risk assessment. This ADR records the conclusion in a discoverable place.
+1. **The adapter abstraction works.** Every phase from PHASE-02 through PHASE-11 is substrate-agnostic by construction. Either substrate can satisfy the entire stack without client contract changes.
 
-### Decision
+2. **The operator-experience friction trigger fired.** ADR-003's originally documented trigger #4 — "New operators consistently fail to install the external gateway binary alongside MCOS" — was observed in practice. This activated PHASE-12 per the documented trigger mechanism.
 
-**Keep MCPJungle as the v0.6.x default gateway substrate.** The `IMcpGateway` adapter shape is preserved, no source code changes, no version bump, no client contract changes.
+PHASE-12 built `NativeHttpSysGatewayAdapter` — a Win32 HTTP.sys-backed MCP gateway running in-process inside `MasterControlServiceHost.exe` — and it shipped at v0.9.0. The external gateway binary approach was retired in the same release.
 
-**Defer the native HTTP.sys gateway to a conditional future phase (proposed PHASE-12) gated on operational triggers.** PHASE-12 is not authored or scheduled today. It is documented as a hand-off so a future maintainer who sees one of the trigger conditions has a starting point.
+---
 
-The triggers that would activate PHASE-12, in order of likelihood:
+## Decision
 
-1. **Measured throughput cap with operational impact.** Real LAN AI-client traffic shows MCPJungle saturating below the p95 we need to support.
-2. **Confirmed session-affinity break under load.** PHASE-07's sticky-session contract (FORBIDDEN-CONTRACT §2.4) is observably violated by MCPJungle's routing.
-3. **MCPJungle release-cadence stall.** Upstream does not track an MCP spec version we need to ship.
-4. **Operator-experience friction blocks adoption.** New operators consistently fail to install MCPJungle alongside MCOS.
-5. **Vendoring policy change.** A future ADR makes either ADR-002 §11 rule different.
+**The only shipping MCP gateway substrate is `NativeHttpSysGatewayAdapter` — the in-process Win32 HTTP.sys adapter behind `IMcpGateway`.**
 
-If any trigger is observed, the next maintainer runs the migration plan in `docs/implementation/PHASE-11-NATIVE-GATEWAY-EVALUATION.md` §3 and authors PHASE-12.
+The legacy external gateway binary approach is retired. `cfg.mcpGateway.type` is retained for backward-compatible JSON deserialization only. The runtime always constructs `NativeHttpSysGatewayAdapter` regardless of the value stored in config.
 
-### What this ADR does NOT change
+### Substrate alternatives considered
 
-- ADR-002 §2 remains the canonical statement of the gateway-first model. The `IMcpGateway` interface is locked; both substrates must satisfy it.
-- ADR-002 §11 remains in force. Forsetti is sealed; MCPJungle is supervised, not vendored. Any future native gateway is first-party MCOS C++ that respects the same vendoring rule.
-- The PHASE-02 honest-fallback rule stays in force: the supervised-mock mode reports `state=configured`, `health=unhealthy`, `message="No gateway binary configured."` and the dashboard renders that honestly. No fake live infrastructure (ADR-002 §9).
-- PHASE-10's release gate stays in force. The CI pair (`windows-build-test-package.yml` + `release.yml`) does not change shape; whichever substrate is configured is exercised by the gate.
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart TB
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
 
-### What this ADR does explicitly change
+    Q[Substrate selection\nPHASE-11 evaluation]:::core
 
-- The keep-or-replace question is **decided** rather than open. Future sessions and operators do not need to re-derive it from PHASE-02 + PHASE-08 evidence.
-- The native gateway is no longer "possible" — it is "conditional, with documented triggers, requirements, and migration plan."
-- The MCOS feature roadmap can plan around supervised MCPJungle being the gateway substrate for the v0.6.x line, with a defined escape hatch.
+    OPT1[External Go binary\nsupervised child process\nvia Job Objects]:::gov
+    OPT2[Third-party HTTP server\nvendored into C++ tree]:::gov
+    OPT3[Docker sidecar gateway]:::gov
+    OPT4[NativeHttpSysGatewayAdapter\nin-process Win32 HTTP.sys\nfirst-party C++20]:::pool
 
-### Consequences
+    R1[Rejected - operator friction\ninstall complexity\nprocess-boundary latency\nnot Windows-native]:::gov
+    R2[Rejected - ADR-002 §11\nvendoring policy forbids\nthird-party HTTP in C++ tree]:::gov
+    R3[Rejected - ADR-002 §10\nDocker not the required\nWindows production path]:::gov
+    CHOSEN[CHOSEN - zero external install\nWindows-native\nin-process performance\nfull IMcpGateway impl]:::pool
 
-Positive:
+    Q --> OPT1 --> R1
+    Q --> OPT2 --> R2
+    Q --> OPT3 --> R3
+    Q --> OPT4 --> CHOSEN
+```
 
-- No engineering capacity is consumed on speculative native-gateway work. The seven-to-eighteen-week effort estimate (PHASE-11 evaluation §2.6) goes to other features.
-- The realignment package's "ship a Windows-native LAN MCP Gateway host" mandate is met today. No further substrate work is on the critical path.
-- The decision is reversible. The adapter abstraction was specifically designed for this. If a trigger fires, the migration plan is already written.
+---
 
-Negative:
+## NativeHttpSysGatewayAdapter — what it is
 
-- The Windows-native posture of the product is partially compromised. MCPJungle is a Go binary supervised by Job Object — Windows-compatible but not Windows-native. The marketing claim "Windows-native" is true of MCOS itself; it is *not* true of the gateway substrate today.
-- Operator first-time-install friction persists. MCPJungle is a separate download and configure step.
-- Per-MCP-request latency carries a process-boundary hop. We do not know the magnitude. This is the largest evidence gap.
-- A future PHASE-12 carries non-trivial scope. The lift estimate is documented; the engineering owner is not.
+`NativeHttpSysGatewayAdapter` implements `IMcpGateway` using the Win32 HTTP.sys kernel-mode stack (`httpapi.lib`). It runs inside `MasterControlServiceHost.exe` — no child process, no inter-process hop, no separate binary to install.
 
-Neutral:
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart LR
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
 
-- Either outcome of a future PHASE-12 (keep-MCPJungle or build-native) stays inside the `IMcpGateway` adapter. ADR-002 §2's reversibility guarantee holds in both directions.
+    AI[AI client\nLAN host]:::ext
+    HTTP[HTTP.sys URL Group\nkernel-mode TCP :8080]:::store
+    ADAPT[NativeHttpSysGatewayAdapter\nIMcpGateway impl\nin MasterControlServiceHost.exe]:::core
+    PROTO[McpProtocol\nJSON-RPC decode + encode\ntools/list tools/call\nnotifications/initialized]:::core
+    BRIDGE[McpStdioBridge\nbidirectional pipe per instance]:::core
+    LR[LeaseRouter\nsticky + least-loaded]:::core
+    POOL[Supervised worker pool instance\nnpx-spawned child process]:::pool
 
-### Implementation note
+    AI -->|POST /mcp| HTTP --> ADAPT --> PROTO --> BRIDGE --> LR --> POOL
+    POOL -->|JSON-RPC response| BRIDGE --> PROTO --> ADAPT --> HTTP --> AI
+```
 
-This ADR is docs-only. No runtime, no test, no schema, no contract changes. The `IMcpGateway` interface, `McpJungleGatewayAdapter`, `FakeMcpGatewayAdapter`, the gateway HTTP routes (`/api/gateway/*`), and the dashboard panels all remain exactly as they shipped through PHASE-10. The PHASE-11 completion report enumerates files changed (only this ADR, the evaluation memo, the drift inventory row, and the phase report itself).
+| Component | Source |
+|---|---|
+| `IMcpGateway` interface | `include/MasterControl/McpGatewayAdapters.h` |
+| `NativeHttpSysGatewayAdapter` impl | `src/MasterControlApp/McpGatewayAdapters.cpp` |
+| `McpStdioBridge` | `src/MasterControlApp/McpStdioBridge.cpp` |
+| `McpProtocol` | `src/MasterControlApp/McpProtocol.cpp` |
+| Adapter selection in runtime | `src/MasterControlApp/MasterControlRuntime.cpp` (construction site) |
+| HTTP.sys link dependency | `src/MasterControlApp/CMakeLists.txt` — `httpapi.lib` |
 
-### References
+---
 
-- [ADR-002 §2](ADR-002-gateway-first-mcp-realignment.md) — gateway-first decision
-- [ADR-002 §11](ADR-002-gateway-first-mcp-realignment.md) — vendoring rules
-- [docs/implementation/PHASE-11-NATIVE-GATEWAY-EVALUATION.md](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/implementation/PHASE-11-NATIVE-GATEWAY-EVALUATION.md) — full evaluation memo
-- [handoff/realignment/PHASE-11-native-gateway-option.md](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/../handoff/realignment/PHASE-11-native-gateway-option.md) — phase file
-- [handoff/realignment/PHASE-02-completion-report.md](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/../handoff/realignment/PHASE-02-completion-report.md) — adapter spike
-- [docs/wiki/Operations/Packaging-and-Gateway-Binary.md](../Operations/Packaging-and-Gateway-Binary.md) — operator guidance for the supervised path
+## MCP protocol surface
+
+| Method | Behaviour |
+|---|---|
+| `POST /mcp` (initialize) | MCP handshake; returns `serverInfo` with name `MCOS Native Gateway` and version |
+| `POST /mcp` (tools/list) | Returns aggregated tool list from all ready pool instances |
+| `POST /mcp` (tools/call) | Routes to lease-router-selected instance; stdio bridge delivers request and returns response |
+| `GET /mcp` | Returns HTTP 405 Method Not Allowed (confirms listener is alive) |
+| `GET /health` (or configured `mcpGateway.healthPath`) | Returns structured JSON with `gateway.state` and `gateway.health` |
+| `notifications/initialized` | Accepted; no-op |
+
+Session affinity: the adapter honours `Last-Session-ID` in the request context to route stateful sessions to their original instance.
+
+---
+
+## What this ADR does NOT change
+
+- ADR-002 §2 remains the canonical statement of the gateway-first model. The `IMcpGateway` interface is locked; any future substrate must satisfy it.
+- ADR-002 §11 remains in force. Forsetti is sealed; the native gateway is first-party MCOS C++ and respects the same vendoring rule.
+- The honest-fallback rule stays in force: when `mcpGateway.enabled=false`, the runtime reports honest `state=disabled` and the port returns `503 Service Unavailable`. No fake live infrastructure.
+- PHASE-10's release gate stays in force. CI exercises the native adapter on every build.
+
+## What this ADR explicitly changes
+
+- The keep-or-replace question is **resolved** rather than open. The external gateway binary approach is retired.
+- Operators no longer install any external dependency for the MCP gateway surface — the MSI is sufficient.
+- `cfg.mcpGateway.type` is a deserialization-only field. It does not control runtime behaviour.
+- The `FakeMcpGatewayAdapter` test double remains for unit and integration testing. It satisfies `IMcpGateway` and is not shipped.
+
+---
+
+## Consequences
+
+**Positive.** Zero external binary means zero operator install friction for the gateway. The Windows-native posture is fully honoured — HTTP.sys is a first-class Win32 API. In-process performance removes the process-boundary hop that the supervised-child model carried. The `IMcpGateway` abstraction means future substrates (if ever needed) slot in without client contract changes.
+
+**Negative.** The in-process substrate carries more MCOS-owned code than the supervised-child approach did. Defects in `NativeHttpSysGatewayAdapter` or `McpStdioBridge` affect the same process as the rest of the runtime. Crash isolation between the gateway and the supervisor is weaker than in a two-process design.
+
+**Neutral.** If a future ADR activates a new substrate (e.g. a high-performance async variant), it slots into `IMcpGateway` and is wired through `cfg.mcpGateway.type` at construction time. ADR-002 §2's reversibility guarantee holds.
+
+---
+
+## Acceptance criteria (verified at PHASE-12 ship)
+
+| Check | Result |
+|---|---|
+| MCP initialize handshake succeeds against `http://lan-ip:8080/mcp` | Verified |
+| `serverInfo.name` == `MCOS Native Gateway` | Verified |
+| `tools/list` and `tools/call` route through supervisor + lease router | Verified |
+| Boot self-test gateway probes green | Verified |
+| `GET /mcp` returns HTTP 405 | Verified |
+| `GET /health` returns 200 with `gateway.state` | Verified |
+| `scripts/check-mastercontrol-forsetti.ps1` passes | Verified |
+| `ctest` passes with native adapter tests | Verified |
+
+---
+
+## If a future substrate is needed
+
+A future maintainer who observes a genuine need for a different substrate should:
+
+1. Author a new ADR that supersedes this one, documenting the trigger and the evidence.
+2. Implement a new class satisfying `IMcpGateway` exactly.
+3. Wire it through `cfg.mcpGateway.type` at the construction site in `MasterControlRuntime.cpp`.
+4. Ship `NativeHttpSysGatewayAdapter` alongside it for operators who prefer the current substrate.
+5. Update `check-mastercontrol-forsetti.ps1` if architecture assumptions change.
+
+No client contract changes are required — the topology stays single-endpoint to clients regardless of which `IMcpGateway` impl is active.
+
+---
+
+## References
+
+- [ADR-002 §2](ADR-002-gateway-first-mcp-realignment) — gateway-first decision and `IMcpGateway` abstraction
+- [ADR-002 §11](ADR-002-gateway-first-mcp-realignment) — vendoring rules
+- `handoff/realignment/PHASE-11-native-gateway-option.md` — evaluation memo
+- `handoff/realignment/PHASE-12-native-http-sys-gateway.md` — PHASE-12 implementation packet
+- `handoff/realignment/manifest.json` — phase manifest with PHASE-12 status and acceptance criteria
+- [Gateway](Gateway) — runtime gateway surface documentation
+- [Packaging and MSI](Packaging-and-Gateway-Binary) — what the MSI installs
+
+---
+
+## Related pages
+
+[Architecture Decisions](Architecture-Decisions) · [ADR-001](ADR-001-lan-client-control-plane) · [ADR-002](ADR-002-gateway-first-mcp-realignment) · [Architecture](Architecture) · [Gateway](Gateway) · [Packaging and MSI](Packaging-and-Gateway-Binary) · [Windows Firewall LAN Mode](Windows-Firewall-LAN-Mode) · [Versions](Versions)

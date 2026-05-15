@@ -1,254 +1,329 @@
 # Configuration
 
-The single source of truth for runtime behavior is `mcos.json`, written to `%ProgramData%\Master Control Orchestration Server\` on first run. Edit it from the WinUI Settings panel, the dashboard, or directly.
+> **Type:** Reference · **Audience:** Operators editing MCOS runtime configuration · **Version:** v0.11.0-alpha.1
 
-This page documents every field, when to change it, and how to apply the change.
+All runtime behaviour is controlled by a single JSON file: `mcos.config.json`. The file lives in the per-host MCOS instance directory, resolved at startup by `FileBackedConfigurationService`. Every field has a safe default — a blank or missing file is self-healed on load.
+
+> **Warning:** `POST /api/config` **replaces the entire document**. Sending a partial object such as `{ "instanceName": "foo" }` silently wipes every other top-level key including `activeProfile`, `mcpGateway`, `pools`, and `clients`. Always follow the GET-mutate-POST pattern shown in this page.
 
 ---
 
-## Where the file lives
+## File location
 
 | Path | Notes |
-|---|---|
-| `%ProgramData%\Master Control Orchestration Server\mcos.json` | Operator-edited config |
-| `%ProgramData%\Master Control Orchestration Server\runtime\` | Runtime state, logs |
-| `C:\Program Files\Master Control Orchestration Server\` | Installed binaries |
+| --- | --- |
+| `%ProgramData%\Master Control Orchestration Server\mcos.config.json` | Primary config file on a standard MSI install |
+| Runtime state and logs | `%PUBLIC%\Documents\Master Control Orchestration Server\logs\` |
 
-`%ProgramData%` is typically `C:\ProgramData`. The directory is created by the MSI on install and is preserved across upgrades.
-
----
-
-## How to edit configuration
-
-Three ways, in order of preference:
-
-### 1. WinUI Settings panel (interactive)
-
-Start menu → Master Control Orchestration Server → **Settings**. Editable fields:
-
-- Instance name
-- Bind address
-- Browser port (operator surface)
-- Beacon port
-- Beacon enabled (toggle)
-- Resource allocation: CPU %, memory %, bandwidth %, storage %
-
-Click **Apply Host Settings** to persist. The shell calls `POST /api/config` against the local admin API — service stays up.
-
-### 2. Browser dashboard (PHASE-09 Settings link is a future item — for now use the WinUI shell or the API directly)
-
-You can hit the admin API yourself. **`POST /api/config` is a full-document replace** — fetch first, mutate, and re-send:
-
-```powershell
-# Read current config
-$cfg = Invoke-RestMethod http://localhost:7300/api/config
-
-# Mutate one or more fields
-$cfg.instanceName = 'mcos-eng-lab-1'
-$cfg.activeProfile.preferredBindAddress = '192.168.1.7'   # see "Advertised IP" below
-
-# Send the whole document back
-Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/config `
-  -Body ($cfg | ConvertTo-Json -Depth 12 -Compress) `
-  -ContentType 'application/json'
-```
-
-Sending a partial document (e.g., `@{ instanceName = '...' }`) drops every other field on the floor. Always fetch-mutate-send.
-
-### 3. Direct file edit (for fields the UI does not expose)
-
-```powershell
-notepad "$env:ProgramData\Master Control Orchestration Server\mcos.json"
-# After saving, restart the service so the new config is read:
-Restart-Service MasterControlOrchestrationServer
-```
-
-The Settings UI exposes the fields most operators change. Everything else (gateway substrate config, security flags, advanced policy) is only via direct file edit or the API.
+`FileBackedConfigurationService` resolves the instance directory at startup. The exact path is logged in `runtime/events.jsonl` on first launch.
 
 ---
 
-## Fields, in full
+## Config load and self-heal flow
 
-The defaults come from `buildDefaultConfiguration()` in `src/MasterControlApp/MasterControlDefaults.cpp`. A blank `mcos.json` gets every field filled with the default.
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart TB
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
 
-### Top level
+    Boot([Service start]):::core
+    Locate["FileBackedConfigurationService\nresolve instance directory"]:::core
+    Exists{"mcos.config.json\nexists?"}:::core
+    Read["Read JSON from disk"]:::store
+    ParseOK{"Parse succeeded?"}:::core
+    Defaults["buildDefaultConfiguration()\nall safe defaults"]:::pool
+    ProfileOK{"activeProfile\npresent and valid?"}:::core
+    ReseedProfile["Re-seed activeProfile identity\ndetectLocalEnvironment()\nwarning to events.jsonl"]:::bad
+    EndpointsOK{"baseline catalog\nendpoints present?"}:::core
+    ReseedEndpoints["Re-seed missing\nbaseline endpoints\nwarning to events.jsonl"]:::bad
+    Ready([Configuration ready\nRuntime starts]):::pool
 
-```json
-{
-  "instanceId": "mcos-<uuid>",
-  "instanceName": "Master Control Orchestration Server",
-  "bindAddress": "0.0.0.0",
-  "browserPort": 7300,
-  "beaconPort": 7301,
-  "beaconEnabled": true
-}
+    Boot --> Locate
+    Locate --> Exists
+    Exists -->|no| Defaults
+    Exists -->|yes| Read
+    Read --> ParseOK
+    ParseOK -->|no| Defaults
+    ParseOK -->|yes| ProfileOK
+    Defaults --> ProfileOK
+    ProfileOK -->|missing or invalid| ReseedProfile
+    ProfileOK -->|ok| EndpointsOK
+    ReseedProfile --> EndpointsOK
+    EndpointsOK -->|missing| ReseedEndpoints
+    EndpointsOK -->|ok| Ready
+    ReseedEndpoints --> Ready
 ```
 
-| Field | Default | When to change |
-|---|---|---|
-| `instanceId` | UUID-backed `mcos-<uuid>` | Override to a recognizable name like `mcos-eng-lab-1`. Stable across restarts. Used as the DNS-SD instance label so multiple hosts on the same LAN don't collide. |
-| `instanceName` | "Master Control Orchestration Server" | Human-friendly name shown in the dashboard header and the WinUI shell. |
-| `bindAddress` | `0.0.0.0` (all interfaces) | Set to a specific LAN-facing IP if the host is multi-homed and you want MCOS bound to a single NIC. |
-| `browserPort` | `7300` | Change if 7300 conflicts. Operator dashboard + admin API live here. |
-| `beaconPort` | `7301` | Change if 7301 conflicts. Legacy UDP discovery beacon. |
-| `beaconEnabled` | `true` | Disable if your LAN has many hosts and the beacon broadcast is noisy. DNS-SD is independent and stays on. |
+**Self-heal behaviour (active since v0.9.x):** if the on-disk config has been wiped or partially corrupted, `FileBackedConfigurationService` re-seeds the `activeProfile` identity block from `detectLocalEnvironment()` and any missing baseline-catalog endpoints before handing the config to the runtime. The service starts cleanly rather than failing. A `warn`-severity event is written to `runtime/events.jsonl` for each re-seeded field.
 
-### `activeProfile` — Advertised IP / host identity
+---
 
-`activeProfile` is the operator-controllable identity layer. It is auto-populated on first run from `detectLocalEnvironment()` (host name, OS string, default MAC, primary IPv4) and seeded with the default endpoints. Two of its fields are commonly tuned:
+## Top-level key reference
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `instanceName` | string | `"Master Control Orchestration Server"` | Human label shown in dashboard header and WinUI Shell |
+| `activeProfile` | object | Auto-detected | Host identity and advertised IP — see below |
+| `mcpGateway` | object | See below | MCP gateway substrate config |
+| `listener` | object | See below | Admin HTTP listener config |
+| `httpListenerPort` | int | `7300` | Admin surface port (shorthand; also reflected in `listener`) |
+| `telemetry` | object | See below | Telemetry collection and persistence settings |
+| `governance` | object | See below | Forsetti governance and CLU config |
+| `discovery` | object | See below | DNS-SD and UDP beacon settings |
+| `lan` | object | See below | LAN trust and auth posture |
+| `pools` | array | `[]` | Managed endpoint pool definitions — managed via `/api/pools` |
+| `mcpServers` | array | `[]` | MCP server registration catalog |
+| `subAgents` | array | `[]` | Sub-agent registration catalog |
+| `clients` | array | `[]` | LAN client records — managed via `/api/clients` |
+
+---
+
+## `activeProfile`
+
+Auto-populated on first run from `detectLocalEnvironment()`. Two fields are commonly tuned by operators.
 
 ```json
 "activeProfile": {
-  "environmentName": "PC-GAMING-R7-58 - Windows 10 Pro 25H2 (build 26200)",
+  "environmentName": "PC-GAMING-R7-58 - Windows 11 Pro (build 26200)",
   "macAddress": "9C:6B:00:13:77:83",
   "preferredBindAddress": "",
-  "seededEndpoints": [ ... ]
+  "seededEndpoints": []
 }
 ```
 
 | Field | When to change |
-|---|---|
-| `preferredBindAddress` | Set to a specific LAN IPv4 (e.g., `192.168.1.7`) when MCOS is on a dual-stack host and the runtime's auto-pick surfaces an IPv6 ULA in `/api/discovery`. The discovery doc, `/.well-known/mcos.json`, and the DNS-SD records (`_mcos._tcp.local`, `_mcos-mcp._tcp.local`, `_mcos-onboarding._tcp.local`) all advertise this IP **as the primary source** — only falling back to `snapshot.primaryIpAddress` (auto-detect) → `bindAddress` → `127.0.0.1` if it is empty. **(v0.6.4+ behaviour.)** |
+| --- | --- |
+| `preferredBindAddress` | Set to a specific LAN IPv4 (e.g. `192.168.1.7`) when the host is multi-homed and the auto-detected address surfaces an IPv6 ULA in discovery documents. DNS-SD records, `/.well-known/mcos.json`, and `/api/discovery` all advertise this value as the primary source. |
 | `environmentName` | Human-readable host description shown in the dashboard environment narrative. |
-| `macAddress` | Auto-detected; safe to leave alone. |
-| `seededEndpoints[].host` | If you change `preferredBindAddress`, also rewrite each seeded endpoint's `host` field so the dashboard's seeded-endpoint surface reports the same IP. The runtime does not re-seed these on a config write. |
+| `seededEndpoints[].host` | If `preferredBindAddress` changes, update each seeded endpoint's `host` field to match. The runtime does not re-seed these on a config write. |
 
-**Recipe — set the advertised IP in one shot:**
+---
+
+## `mcpGateway`
+
+Controls the MCP gateway binding. As of v0.11.0-alpha.1 the runtime always constructs `NativeHttpSysGatewayAdapter` — the `type` field is retained for backwards-compatible deserialization only.
+
+```json
+"mcpGateway": {
+  "type": "native",
+  "listenPort": 8080,
+  "mcpPath": "/mcp"
+}
+```
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `type` | `"native"` | Kept for back-compat deserialization only. Runtime always uses the native HTTP.sys adapter regardless of this value. |
+| `listenPort` | `8080` | Port HTTP.sys binds for MCP traffic. AI clients connect here. |
+| `mcpPath` | `"/mcp"` | URL path for MCP requests. Almost never changes. |
+
+> **Note:** Older config files may still contain `"type": "mcpjungle"` or legacy fields like `binaryPath`, `databasePath`, and `mode`. These deserialize without error and are silently ignored at runtime. They can be removed on the next GET-mutate-POST cycle.
+
+---
+
+## `listener`
+
+Admin HTTP listener — operator UI and all `/api/*` routes.
+
+```json
+"listener": {
+  "bindAddress": "0.0.0.0",
+  "port": 7300
+}
+```
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `bindAddress` | `"0.0.0.0"` | Set to a specific IP to restrict the admin surface to one NIC |
+| `port` | `7300` | Admin API and dashboard port |
+
+---
+
+## `telemetry`
+
+```json
+"telemetry": {
+  "enabled": true,
+  "persistenceThreshold": "warn"
+}
+```
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `enabled` | `true` | Master switch for telemetry collection |
+| `persistenceThreshold` | `"warn"` | Severity at or above which events persist to disk. Values: `debug`, `info`, `warn`, `error`. Set in v0.10.21. |
+
+The two persistence files per component are each capped at ~50 MB live + ~50 MB rotated (`.1.jsonl`). See [Telemetry-and-Activity](Telemetry-and-Activity) for the full persistence schema.
+
+---
+
+## `governance`
+
+```json
+"governance": {
+  "forsetti": true,
+  "clu": true,
+  "bundlePlatform": "windows"
+}
+```
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `forsetti` | `true` | Enables Forsetti governance enforcement. Must not be disabled. |
+| `clu` | `true` | Enables CLU (Controlled Language Understanding) policy layer. Must not be disabled. |
+| `bundlePlatform` | `"windows"` | Platform tag used when generating governance bundles for clients |
+
+---
+
+## `discovery`
+
+```json
+"discovery": {
+  "beaconEnabled": true,
+  "beaconPort": 7301,
+  "mdnsEnabled": true
+}
+```
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `beaconEnabled` | `true` | Enables UDP JSON beacon broadcast on `beaconPort` |
+| `beaconPort` | `7301` | UDP port for the beacon. Must be open in the Windows Firewall (Private/Domain). |
+| `mdnsEnabled` | `true` | Enables DNS-SD registration via `DnsServiceRegister` |
+
+---
+
+## `lan`
+
+```json
+"lan": {
+  "trust": "lan",
+  "auth": "none"
+}
+```
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `trust` | `"lan"` | Trust posture advertised in DNS-SD TXT and discovery documents |
+| `auth` | `"none"` | Auth posture. Must remain `"none"` — app-layer auth is deferred to the retail build. |
+
+---
+
+## `pools`, `mcpServers`, `subAgents`, `clients`
+
+These arrays are managed through their respective API routes rather than direct file edits. The runtime writes back to `mcos.config.json` after each mutating API call so state survives restarts.
+
+| Array | Managed via | Reference |
+| --- | --- | --- |
+| `pools[]` | `POST /api/pools` and family | [Worker-Pools](Worker-Pools) |
+| `clients[]` | `POST /api/clients` and family | [LAN-Clients](LAN-Clients) |
+| `mcpServers[]` | `POST /api/runtime/mcp-servers` | [API-Reference](API-Reference) |
+| `subAgents[]` | `POST /api/runtime/sub-agents` | [Sub-Agents](Sub-Agents) |
+
+---
+
+## GET-mutate-POST pattern
+
+This is the **only safe way** to update configuration via the API. Any other approach risks wiping omitted top-level keys.
+
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart LR
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+
+    GET["1. GET /api/config\nFull document in memory"]:::core
+    Mutate["2. Mutate only needed fields\nin the in-memory object"]:::core
+    POST["3. POST /api/config\nFull document back"]:::core
+    Verify["4. GET /api/config\nVerify the change landed"]:::pool
+    Partial["POST partial doc\n{instanceName: foo}"]:::bad
+    Wipe["Wipes all other top-level keys\nincluding activeProfile, pools, clients"]:::bad
+
+    GET --> Mutate
+    Mutate --> POST
+    POST --> Verify
+
+    Partial -->|wrong approach| Wipe
+```
+
+```powershell
+# 1. Read the full current document
+$cfg = Invoke-RestMethod http://localhost:7300/api/config
+
+# 2. Mutate only what you need
+$cfg.instanceName = 'mcos-eng-lab-1'
+$cfg.activeProfile.preferredBindAddress = '192.168.1.7'
+
+# 3. POST the entire document back
+Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/config `
+  -Body ($cfg | ConvertTo-Json -Depth 14 -Compress) `
+  -ContentType 'application/json'
+
+# 4. Verify the change landed
+Invoke-RestMethod http://localhost:7300/api/config | Select-Object instanceName
+```
+
+### Updating the advertised IP
 
 ```powershell
 $cfg = Invoke-RestMethod http://localhost:7300/api/config
-$old = '<auto-detected IPv6 ULA from your machine>'
 $new = '192.168.1.7'
 
 $cfg.activeProfile.preferredBindAddress = $new
+# Update any seeded endpoint hosts that carried the old IP
 foreach ($ep in $cfg.activeProfile.seededEndpoints) {
-  if ($ep.host -eq $old) { $ep.host = $new }
+  if ($ep.host -ne 'localhost' -and $ep.host -ne '127.0.0.1') {
+    $ep.host = $new
+  }
 }
 
 Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/config `
   -Body ($cfg | ConvertTo-Json -Depth 14 -Compress) `
   -ContentType 'application/json'
+
+# Confirm discovery documents reflect the new IP
+Invoke-RestMethod http://localhost:7300/api/discovery |
+  Select-Object -ExpandProperty gateway | Select-Object mcpUrl
 ```
-
-After the POST, re-read `/api/discovery` and `/.well-known/mcos.json` — `serverIpAddress` and every URL inside should reflect the new IP immediately.
-
-### `mcpGateway`
-
-The MCP gateway substrate. Controls the AI-client-facing surface.
-
-```json
-"mcpGateway": {
-  "type": "mcpjungle",
-  "enabled": false,
-  "binaryPath": "",
-  "listenHost": "0.0.0.0",
-  "listenPort": 8080,
-  "mcpPath": "/mcp",
-  "healthPath": "/health",
-  "databasePath": "",
-  "mode": "lan-trusted"
-}
-```
-
-| Field | Default | When to change |
-|---|---|---|
-| `type` | `mcpjungle` | Future option `native` activates the conditional PHASE-12 native HTTP.sys gateway. ADR-003 keeps `mcpjungle` for v0.6.x. |
-| `enabled` | `false` | Set to `true` once you have configured a `binaryPath` AND want MCOS to spawn it. With `enabled=true` and an empty `binaryPath`, MCOS runs in supervised-mock mode and reports `health=unknown` honestly. |
-| `binaryPath` | empty | Absolute path to the MCPJungle binary on this host. Required for live gateway behavior. See [Packaging](Packaging-and-Gateway-Binary). |
-| `listenHost` | `0.0.0.0` | What host MCPJungle binds. Same multi-homed considerations as `bindAddress`. |
-| `listenPort` | `8080` | The MCP gateway port. AI clients connect here. Change if 8080 is taken. The MSI's firewall rule and the dashboard auto-template against this value. |
-| `mcpPath` | `/mcp` | Path under the listen host where MCP requests land. Almost never changes. |
-| `healthPath` | `/health` | Path the adapter probes via WinHTTP every N seconds. Almost never changes. |
-| `databasePath` | empty | If MCPJungle wants a local store, set its path here. Optional. |
-| `mode` | `lan-trusted` | Reserved for future use. Documents the trust posture. |
-
-### `security`
-
-```json
-"security": { "allowOpenLanAccess": false }
-```
-
-| Field | Default | When to change |
-|---|---|---|
-| `allowOpenLanAccess` | `false` | When `true`, the MSI's firewall integration adds an inbound rule for the operator surface (browser port). When `false`, no operator-surface inbound rule is added — useful if you only want the host reachable via loopback for testing. The AI-client gateway rule is independent. |
-
-### `resourcePolicy`
-
-Policy hint for any worker that asks the runtime "how much should I take?". Today the runtime does not enforce these — they document operator intent.
-
-```json
-"resourcePolicy": {
-  "cpuAllocationPercent": 50,
-  "memoryAllocationPercent": 50,
-  "bandwidthAllocationPercent": 100,
-  "storageAllocationPercent": 50,
-  "enforce": false
-}
-```
-
-| Field | Default | When to change |
-|---|---|---|
-| `cpuAllocationPercent` | `50` | Documented hint of what fraction of CPU the worker pools should use. |
-| `memoryAllocationPercent` | `50` | Documented hint. |
-| `bandwidthAllocationPercent` | `100` | Documented hint. |
-| `storageAllocationPercent` | `50` | Documented hint. |
-| `enforce` | `false` | Reserved. When `true`, future work would translate the percentages into Job Object resource limits. Keep `false` for now. |
-
-### `pools` (managed endpoint pools)
-
-Pools register via `POST /api/pools` rather than via direct edit. The runtime persists pools to `mcos.json` so they survive restarts.
-
-```json
-"pools": [
-  {
-    "poolId": "mcos-shell-tools",
-    "kind": "mcp-server",
-    "logicalMcpUrl": "http://localhost:18443/mcp/shell",
-    "template": {
-      "transport": "streamable_http",
-      "executablePath": "C:\\Program Files\\...\\my-mcp-shell.exe",
-      "arguments": [],
-      "environment": {},
-      "workingDirectory": ""
-    },
-    "scalePolicy": {
-      "minInstances": 0,
-      "maxInstances": 4,
-      "maxActiveLeasesPerInstance": 8
-    },
-    "drainPolicy": {
-      "gracefulSeconds": 30,
-      "forceTerminateOnTimeout": true
-    },
-    "healthProbe": {
-      "path": "/health",
-      "intervalSeconds": 10,
-      "timeoutMs": 1500
-    }
-  }
-]
-```
-
-See [Worker Pools](Worker-Pools) for the full model and the `POST /api/pools` flow.
-
-### Other top-level fields
-
-A few legacy fields from ADR-001 are still honored on the operator surface — `clients[]`, `clientConfigBundles[]`, etc. Most operators do not edit these by hand; the dashboard's LAN Identity surface manages them.
 
 ---
 
-## How to apply changes
+## `droppedKeys` diagnostic (v0.10.17)
 
-| Scope of change | What to do |
-|---|---|
-| Anything in `instance*`, `bind*`, `*Port`, `beacon*`, `security`, `resourcePolicy` | Apply via WinUI Settings or the dashboard. The runtime hot-reads after the API call. |
-| `mcpGateway.*` | Edit `mcos.json` directly. Restart the service so the gateway adapter rebuilds with the new config. |
-| Adding / removing a pool | Use `POST /api/pools` (via dashboard or curl). Live. |
-| Changing a pool's scale policy | `POST /api/pools` upserts the existing pool definition. |
-| Changing fundamental things (`instanceId`, anything ports-related across the gateway) | Restart the service and re-apply firewall rules with the new ports. |
+When a POST body to a supported route contains unknown top-level keys, the response includes an additive `droppedKeys` array. The update proceeds for recognized fields — this is informational only.
+
+```json
+{
+  "succeeded": true,
+  "droppedKeys": ["legacyField", "deprecatedOption"]
+}
+```
+
+Routes that emit `droppedKeys`: `POST /api/config`, `POST /api/clients`, `POST /api/pools`, `POST /api/telemetry/heartbeat`, `POST /api/clients/{id}/privileges`, `POST /api/runtime/mcp-servers`, `POST /api/runtime/sub-agents`, `POST /api/runtime/subagent-groups`.
+
+If you see unexpected keys in `droppedKeys` after a config POST, your config file may contain fields from an older MCOS version. They can be removed on the next GET-mutate-POST cycle.
+
+---
+
+## When does a change take effect?
+
+| Scope of change | Method | Service restart needed? |
+| --- | --- | --- |
+| `instanceName`, `activeProfile.*` | GET-mutate-POST | No — hot-applied |
+| `listener.port`, `httpListenerPort` | GET-mutate-POST | Yes — port rebind |
+| `mcpGateway.listenPort`, `mcpGateway.mcpPath` | GET-mutate-POST | Yes — HTTP.sys re-registration |
+| `discovery.beaconEnabled`, `discovery.beaconPort` | GET-mutate-POST | No — beacon restarts in-process |
+| `telemetry.*`, `governance.*` | GET-mutate-POST | No — hot-applied |
+| `pools[]` entries | `POST /api/pools` route | No — live |
+| `clients[]` entries | `/api/clients` routes | No — live |
+| Direct file edit of any field | Edit `mcos.config.json` then restart | Yes |
 
 ```powershell
-# Restart command for changes that need the service to re-read mcos.json:
+# Restart after changes that require it
 Restart-Service MasterControlOrchestrationServer
 ```
 
@@ -256,22 +331,67 @@ Restart-Service MasterControlOrchestrationServer
 
 ## Backup and restore
 
-Pre-realignment best practice carries forward: `mcos.json` is the single source of truth for runtime config. A complete backup is just:
+`mcos.config.json` is the single source of truth for all runtime configuration including pool definitions and client records. Back it up before upgrades or major changes:
 
 ```powershell
-$backupPath = "$env:USERPROFILE\Desktop\mcos-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss').json"
-Copy-Item "$env:ProgramData\Master Control Orchestration Server\mcos.json" $backupPath
-Write-Host "Saved to: $backupPath"
+$src  = "$env:ProgramData\Master Control Orchestration Server\mcos.config.json"
+$dest = "$env:USERPROFILE\Desktop\mcos-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss').json"
+Copy-Item $src $dest
+Write-Host "Saved to: $dest"
 ```
 
-To restore, copy the backup back into place and restart the service. See [Maintenance](Maintenance) §Backup for a fuller backup that includes runtime state, logs, and operator-edited governance profile content.
+To restore: copy the backup back into place and restart the service. For a fuller backup that includes runtime state, logs, and governance content, see [Maintenance](Maintenance).
 
 ---
 
-## Where to next
+## Full annotated example
 
-- **Setting it up the first time** → [Quick Start](Quick-Start)
-- **Adding a worker pool** → [Worker Pools](Worker-Pools) §How to add
-- **Firewall rules for these ports** → [Windows Firewall and LAN Mode](Windows-Firewall-LAN-Mode)
-- **Backups, upgrades, repair** → [Maintenance](Maintenance)
-- **Field-by-field schema source** → `src/MasterControlApp/MasterControlDefaults.cpp`
+```json
+{
+  "instanceName": "mcos-eng-lab-1",
+  "activeProfile": {
+    "environmentName": "PC-GAMING-R7-58 - Windows 11 Pro (build 26200)",
+    "macAddress": "9C:6B:00:13:77:83",
+    "preferredBindAddress": "192.168.1.7",
+    "seededEndpoints": []
+  },
+  "mcpGateway": {
+    "type": "native",
+    "listenPort": 8080,
+    "mcpPath": "/mcp"
+  },
+  "listener": {
+    "bindAddress": "0.0.0.0",
+    "port": 7300
+  },
+  "httpListenerPort": 7300,
+  "telemetry": {
+    "enabled": true,
+    "persistenceThreshold": "warn"
+  },
+  "governance": {
+    "forsetti": true,
+    "clu": true,
+    "bundlePlatform": "windows"
+  },
+  "discovery": {
+    "beaconEnabled": true,
+    "beaconPort": 7301,
+    "mdnsEnabled": true
+  },
+  "lan": {
+    "trust": "lan",
+    "auth": "none"
+  },
+  "pools": [],
+  "mcpServers": [],
+  "subAgents": [],
+  "clients": []
+}
+```
+
+---
+
+## Related pages
+
+[Worker-Pools](Worker-Pools) · [LAN-Clients](LAN-Clients) · [LAN-Discovery](LAN-Discovery) · [Gateway](Gateway) · [Windows-Firewall-LAN-Mode](Windows-Firewall-LAN-Mode) · [Quick-Start](Quick-Start) · [Maintenance](Maintenance) · [API-Reference](API-Reference)

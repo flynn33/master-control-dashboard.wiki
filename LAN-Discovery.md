@@ -1,326 +1,296 @@
 # LAN Discovery
 
-![phase](https://img.shields.io/badge/landed-PHASE--03-00aacc?style=flat-square)
-![api](https://img.shields.io/badge/Win32-DnsServiceRegister-00f6ff?style=flat-square)
-![compat](https://img.shields.io/badge/Bonjour--compatible-yes-1cf2c1?style=flat-square)
+> **Type:** Reference · **Audience:** Operators verifying LAN presence and integrators building discovery-aware clients · **Version:** v0.11.0-alpha.1
 
-How AI clients on the LAN find an MCOS host without manual configuration. Two parallel mechanisms: **DNS-SD service registration** (the canonical Bonjour-compatible path) and a **UDP JSON beacon** (legacy + JS-friendly). Both broadcast the same canonical `DiscoveryDocument`.
+MCOS advertises itself on the LAN through two parallel mechanisms: **DNS-SD service registration** via Win32 `DnsServiceRegister` (the Bonjour-compatible path) and a **UDP JSON beacon** on port 7301. Both surfaces broadcast the same canonical discovery information. The HTTP endpoint `GET /api/discovery` returns the same payload on demand for operators and dashboards that already know the host address.
 
----
-
-## How to verify MCOS is discoverable on the LAN
-
-From a **second machine on the same LAN** (not from the host itself):
-
-```bash
-# macOS
-dns-sd -B _mcos._tcp                  # browse for advertisements
-dns-sd -L mcos-<instanceId> _mcos._tcp local   # full record
-
-# Linux (avahi-utils)
-avahi-browse _mcos._tcp
-avahi-resolve --name mcos-<instanceId>._mcos._tcp.local
-```
-
-```powershell
-# Windows
-Resolve-DnsName -Name _mcos._tcp.local -Type PTR -LlmnrFallback
-
-# Test direct reachability of the gateway TCP port
-Test-NetConnection -ComputerName <mcos-host-ip> -Port 8080
-
-# Pull the discovery document
-Invoke-RestMethod http://<mcos-host>:7300/.well-known/mcos.json | ConvertTo-Json -Depth 6
-```
-
-Expected:
-- `dns-sd` / `avahi-browse` shows `mcos-<instanceId>` advertised
-- `Test-NetConnection` returns `TcpTestSucceeded: True` for port 8080 (and 7300 for the operator surface)
-- The discovery doc returns valid JSON with `auth=none`, `trust=lan`, the gateway URL, and the onboarding paths
-
-If any of these fail, see [Troubleshooting](Troubleshooting) §LAN discovery for the diagnosis chain.
+> **LAN-trust posture:** DNS-SD and the beacon advertise `auth=none, trust=lan`. Clients confirm the trust posture from the TXT record or JSON payload before sending any traffic. No credentials are exchanged during discovery.
 
 ---
 
-## How to disable / re-enable advertising
-
-Advertising fires automatically when the runtime starts. To turn it off:
-
-```powershell
-# Disable the UDP beacon (DNS-SD is independent and stays on)
-$body = @{ beaconEnabled = $false } | ConvertTo-Json
-Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/config -Body $body -ContentType 'application/json'
-
-# Or stop the service entirely (kills both advertising paths)
-Stop-Service MasterControlOrchestrationServer
-```
-
-There is no current toggle to disable DNS-SD without stopping the service. If you need MCOS up but invisible on the LAN, drop the firewall rules:
-
-```powershell
-Get-NetFirewallRule -DisplayName 'MCOS *' | Disable-NetFirewallRule
-```
-
-Re-enable with `Enable-NetFirewallRule`.
-
----
-
-## How to change the instance label
-
-The DNS-SD instance label comes from `mcos.json` `instanceId`. Edit it to a recognizable name:
-
-```powershell
-$body = @{ instanceId = 'mcos-eng-lab-1' } | ConvertTo-Json
-Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/config -Body $body -ContentType 'application/json'
-Restart-Service MasterControlOrchestrationServer
-```
-
-After restart, browsers see `mcos-eng-lab-1._mcos._tcp.local` instead of the UUID-default form.
-
----
-
-## Reference
-
-### 1. Why discovery matters
-
-Without LAN discovery, every client must be hand-configured with the host's IP address, gateway port, governance URL, and onboarding paths. Discovery turns "what's the URL?" into "browse `_mcos._tcp` on the LAN" — solved by every modern OS and most MCP-aware clients out of the box.
+## Discovery surface map
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef sub fill:#0a1018,stroke:#5A00E8,color:#A8DCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
 
-    Host[MCOS host]:::accent
-    DnsSD[Win32 DnsServiceRegister<br/>UDP 5353 mDNS]:::accent
-    Beacon[UDP JSON beacon<br/>UDP 24567 default]:::accent
-    HttpDoc[GET /.well-known/mcos.json<br/>HTTP]:::accent
-
-    Host --> DnsSD
-    Host --> Beacon
-    Host --> HttpDoc
-
-    subgraph LANClients[LAN clients]
-        Bonjour[Bonjour-aware client<br/>finds via DNS-SD]:::good
-        Beacon_Client[Browser tooling<br/>finds via UDP beacon]:::sub
-        Manual[Operator who knows the IP<br/>fetches well-known doc]:::sub
+    subgraph MCOS[MCOS host - advertises via]
+        direction TB
+        DNSSD["DNS-SD\nDnsServiceRegister\nmDNS UDP 5353\n3 service types"]:::core
+        Beacon["UDP beacon\nBroadcast 255.255.255.255:7301\nJSON payload every N seconds"]:::core
+        HTTP["GET /api/discovery\nHTTP :7300\nOn-demand operator pull"]:::core
+        WK["GET /.well-known/mcos.json\nHTTP :7300\nClient-facing discovery URL"]:::core
     end
 
-    DnsSD -.-> Bonjour
-    Beacon -.-> Beacon_Client
-    HttpDoc -.-> Manual
+    subgraph Peers[LAN peer probe methods]
+        direction TB
+        Apple["macOS / Linux\ndns-sd -B\navahi-browse"]:::ext
+        WinMDNS["Windows with Bonjour\nResolve-DnsName PTR\nBonjour Browser"]:::ext
+        WinBeacon["Windows without mDNS\nUDP listener on 7301"]:::ext
+        Manual["Operator knowing host IP\nGET /api/discovery\nor /.well-known/mcos.json"]:::ext
+    end
+
+    DNSSD -.-> Apple
+    DNSSD -.-> WinMDNS
+    Beacon -.-> WinBeacon
+    HTTP -.-> Manual
+    WK -.-> Apple
+    WK -.-> WinMDNS
 ```
 
-The same `DiscoveryDocument` payload is served by all three paths. The UDP beacon strips per-instance fields that would not round-trip through JSON Schema validation; everything else is identical.
+Use DNS-SD for zero-config discovery on Apple and Linux peers, or on Windows peers that have Bonjour installed. Fall back to the UDP beacon on Windows peers without mDNS capability. Use `GET /api/discovery` or `/.well-known/mcos.json` when the host IP is already known.
 
 ---
 
-## 2. Three DNS-SD service types
+## DNS-SD service registration
 
-PHASE-03 registers three Bonjour service types with `Win32 DnsServiceRegister`:
+MCOS registers three Bonjour-compatible service types on startup via `Win32 DnsServiceRegister`:
 
 | Service type | Advertises | Port |
-|---|---|---|
-| `_mcos._tcp.local` | The MCOS instance overall (operator surface URL) | `browserPort` (7300) |
-| `_mcos-mcp._tcp.local` | The MCP gateway URL — what AI clients connect to | `mcpGateway.listenPort` (8080) |
-| `_mcos-onboarding._tcp.local` | The onboarding profiles base URL | `browserPort` (7300) |
+| --- | --- | --- |
+| `_mcos._tcp.local` | MCOS operator surface | `7300` |
+| `_mcos-mcp._tcp.local` | MCP gateway — what AI clients connect to | `8080` |
+| `_mcos-onboarding._tcp.local` | Onboarding profile base URL | `7300` |
 
-Each registration carries the same TXT records:
+### TXT record fields
 
-```
-product=MCOS
-role=mcp-gateway
-gateway=mcpjungle
-mcp_path=/mcp
-config_path=/api/onboarding
-governance_path=/api/governance/bundles
-protovers=2025-03-26
-auth=none
-trust=lan
-clu=true
-forsetti=true
-```
+All three registrations carry TXT records. Fields relevant to clients are listed below:
 
-The TXT field set comes from [`docs/implementation/MCP-GATEWAY-DISCOVERY-CONTRACT.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/MCP-GATEWAY-DISCOVERY-CONTRACT.md). Clients use `auth=none` + `trust=lan` to confirm they have reached the right kind of host before they send any request.
+| TXT field | Value | Notes |
+| --- | --- | --- |
+| `product` | `MCOS` | Product identifier |
+| `role` | `mcp-gateway` | Role tag for the MCP service type; `mcp-gateway-host` on the operator type |
+| `gateway` | `native` | Substrate — reflects v0.11.0 HTTP.sys native adapter |
+| `mcp_path` | `/mcp` | Path component of the MCP URL |
+| `config_path` | `/api/onboarding` | Base path for onboarding profiles |
+| `governance_path` | `/api/governance/bundles` | Base path for CLU/Forsetti governance bundles |
+| `protovers` | `2025-03-26` | MCP protocol revision date |
+| `auth` | `none` | No app-layer authentication |
+| `trust` | `lan` | LAN-trust posture |
+| `clu` | `true` | CLU governance is active |
+| `forsetti` | `true` | Forsetti compliance is active |
 
----
-
-## 3. Browsing it from another machine
-
-```bash
-# macOS
-dns-sd -B _mcos._tcp
-dns-sd -L mcos-<instanceId> _mcos._tcp local
-
-# Linux (avahi-utils)
-avahi-browse _mcos._tcp
-avahi-resolve --name mcos-<instanceId>._mcos._tcp.local
-
-# Windows (PowerShell)
-Resolve-DnsName -Name _mcos._tcp.local -Type PTR -LlmnrFallback
-```
-
-If nothing shows up, work through the [Troubleshooting](Troubleshooting#lan-discovery) checklist.
+> **Note:** The `gateway=native` TXT field reflects the v0.11.0 substrate change. Peers that cached earlier TXT records containing `gateway=mcpjungle` should re-browse after the host upgrades — the stale record disappears when the previous service registration expires.
 
 ---
 
-## 4. The discovery document
+## LAN peer discovery — DNS-SD sequence
 
 ```mermaid
-classDiagram
-    class DiscoveryDocument {
-        +string product
-        +string instanceId
-        +string auth
-        +string trust
-        +vector~string~ protocolVersions
-        +DiscoveryGateway gateway
-        +DiscoveryGovernance governance
-        +DiscoveryOnboarding onboarding
-        +DiscoveryBeacon beacon
-    }
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+sequenceDiagram
+    autonumber
+    participant Peer as LAN peer (macOS / Linux)
+    participant mDNS as mDNS multicast UDP 5353
+    participant MCOS as MCOS host
 
-    class DiscoveryGateway {
-        +string type
-        +string state
-        +string mcpUrl
-        +string healthUrl
-    }
+    Peer->>mDNS: browse _mcos-mcp._tcp.local
+    mDNS->>MCOS: PTR query
+    MCOS-->>mDNS: PTR response\n(mcos-instanceId._mcos-mcp._tcp.local)
+    mDNS-->>Peer: PTR record
 
-    class DiscoveryGovernance {
-        +string profileUrl
-        +string bundlesUrl
-    }
+    Peer->>mDNS: resolve SRV + TXT for instance
+    MCOS-->>mDNS: SRV(host, port=8080) + TXT(auth=none, trust=lan, ...)
+    mDNS-->>Peer: SRV + TXT records
 
-    class DiscoveryOnboarding {
-        +vector~OnboardingPath~ paths
-    }
+    Peer->>MCOS: GET /.well-known/mcos.json (resolved host:7300)
+    MCOS-->>Peer: DiscoveryDocument\n(gatewayMcpUrl, governanceBundleUrl, onboardingPaths)
 
-    class DiscoveryBeacon {
-        +string instanceName
-        +string serverIpAddress
-        +string generatedAtUtc
-        +int port
-    }
+    Peer->>MCOS: GET /api/onboarding/claude-code
+    MCOS-->>Peer: OnboardingProfile + configSnippet
 
-    class OnboardingPath {
-        +string clientType
-        +string url
-    }
-
-    DiscoveryDocument *-- DiscoveryGateway
-    DiscoveryDocument *-- DiscoveryGovernance
-    DiscoveryDocument *-- DiscoveryOnboarding
-    DiscoveryDocument *-- DiscoveryBeacon
-    DiscoveryOnboarding *-- "*" OnboardingPath
+    note over Peer: Client configures itself from the snippet.\nNo operator intervention needed for capable clients.
 ```
-
-Schema: [`docs/implementation/schemas/discovery-document.schema.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/schemas/discovery-document.schema.json).
-
-Two HTTP endpoints serve the document:
-
-| Method | Route | Returns |
-|---|---|---|
-| `GET` | `/.well-known/mcos.json` | Schema-conformant DiscoveryDocument (beacon-only fields stripped — `generatedAtUtc`, `serverIpAddress`, `instanceName`) |
-| `GET` | `/api/discovery` | Full document including the beacon metadata |
-
-The well-known path is the canonical client-facing URL. The `/api/discovery` route is for operators / dashboards that want the beacon metadata too.
 
 ---
 
-## 5. The UDP beacon
+## UDP beacon
 
-A separate `BeaconService` broadcasts the `DiscoveryDocument` over UDP every few seconds. The default port is `24567` (configurable via `mcos.json` `beaconPort`). Set `beaconEnabled=false` to disable.
+A `BeaconService` broadcasts the discovery document over UDP on a configurable interval.
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 sequenceDiagram
     autonumber
     participant Beacon as BeaconService
     participant Disc as DiscoveryService
-    participant LAN as UDP broadcast 255.255.255.255
+    participant LAN as UDP broadcast 255.255.255.255:7301
 
     loop Every N seconds
         Beacon->>Disc: currentDocument()
         Disc-->>Beacon: DiscoveryDocument
-        Beacon->>Beacon: serialize JSON + stamp generatedAtUtc, serverIpAddress
-        Beacon->>LAN: sendto(broadcast, beaconPort, payload)
+        Beacon->>Beacon: stamp generatedAtUtc + serverIpAddress
+        Beacon->>LAN: sendto(broadcast, 7301, JSON payload)
     end
 ```
 
-The beacon exists as the legacy / browser-tooling-friendly path. Newer integrations should use DNS-SD. ADR-001 §3 originally introduced the beacon; PHASE-03 retired the beacon's pre-realignment payload shape and replaced it with the canonical `DiscoveryDocument`.
+**Port:** UDP 7301 (configurable via `cfg.discovery.beaconPort`).
 
----
+**Disable the beacon** if LAN broadcast traffic is undesirable — DNS-SD continues independently:
 
-## 6. The instance ID
-
-Every MCOS host gets a stable `instanceId` of the form `mcos-<uuid>` written into `mcos.json` on first run (Win32 `UuidCreate`). The value is used as the per-DNS-SD instance label so multiple MCOS hosts on the same LAN don't collide.
-
-Operators can override in `mcos.json` if they want a recognizable name:
-
-```json
-{
-  "instanceId": "mcos-eng-lab-1"
-}
+```powershell
+$cfg = Invoke-RestMethod http://localhost:7300/api/config
+$cfg.discovery.beaconEnabled = $false
+Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/config `
+  -Body ($cfg | ConvertTo-Json -Depth 12 -Compress) -ContentType 'application/json'
 ```
 
-The label appears in Bonjour browsers as `mcos-eng-lab-1._mcos._tcp.local`.
+> **Warning:** `POST /api/config` replaces the entire document. Always GET first, mutate in memory, then POST the full object. See [Configuration](Configuration) for the GET-mutate-POST pattern.
 
 ---
 
-## 7. Trust signaling
+## `GET /api/discovery` — JSON beacon endpoint
 
-Two TXT fields make the trust model explicit before any traffic flows:
+Returns the full discovery payload including live gateway state and beacon metadata. Used by the dashboard and operators when the host IP is already known.
 
-- `auth=none` — there is no app-layer authentication on the AI-client gateway. Operators rely on the network firewall.
-- `trust=lan` — this advertisement is intended for the LAN only. Clients that detect a Public-profile network connection should refuse to connect.
+```powershell
+Invoke-RestMethod http://localhost:7300/api/discovery | ConvertTo-Json -Depth 6
+```
 
-This is ADR-002 §1 / §3 declared in the wire format. Clients that ship a Bonjour browser see the trust posture before they fetch the discovery document.
+Key fields in the response:
+
+| Field | Value in v0.11.0-alpha.1 |
+| --- | --- |
+| `product` | `MCOS` |
+| `role` | `mcp-gateway-host` |
+| `trust` | `lan` |
+| `auth` | `none` |
+| `capabilities[]` | `mcp-gateway, native-adapter, dns-sd, udp-beacon, forsetti-governance, clu, mcp-2025-03-26` |
+| `gateway.state` | Live value from `IMcpGateway.CurrentStatus()` |
+| `gateway.mcpUrl` | `http://<host>:8080/mcp` |
+| `onboarding.paths[]` | URLs for all five client-type profiles |
+
+`GET /.well-known/mcos.json` returns the same document with per-request beacon fields (`generatedAtUtc`, `serverIpAddress`) stripped — that is the canonical client-facing discovery URL.
 
 ---
 
-## 8. Firewall scoping
+## Peer probe commands
 
-DNS-SD uses **UDP 5353**. The legacy beacon uses **UDP 24567** (configurable). Without inbound rules on the `Private,Domain` profiles, MCOS advertises but the broadcasts are dropped at the host firewall.
+### macOS
 
-The MSI's "Configure Windows Firewall rules" checkbox creates four rules covering both DNS-SD UDP 5353 and the beacon UDP port (in addition to the gateway TCP and operator TCP ports). See [Windows Firewall and LAN Mode](Windows-Firewall-LAN-Mode) for the snippets and the manual fallback if the checkbox was unticked.
+```bash
+# Browse for all MCOS service types
+dns-sd -B _mcos-mcp._tcp
+dns-sd -B _mcos._tcp
+
+# Resolve a specific instance
+dns-sd -L "mcos-<instanceId>" _mcos-mcp._tcp local
+```
+
+### Linux (avahi-utils)
+
+```bash
+avahi-browse _mcos-mcp._tcp
+avahi-resolve --name mcos-<instanceId>._mcos-mcp._tcp.local
+```
+
+### Windows
+
+```powershell
+# PTR lookup — requires Bonjour / mDNS responder
+Resolve-DnsName -Name _mcos-mcp._tcp.local -Type PTR -LlmnrFallback
+
+# Test TCP reachability directly
+Test-NetConnection -ComputerName <mcos-host-ip> -Port 8080
+
+# Pull the discovery document (when host IP is known)
+Invoke-RestMethod http://<mcos-host>:7300/api/discovery | ConvertTo-Json -Depth 6
+```
+
+### Generic UDP beacon listener (Python — Windows peers without mDNS)
+
+```python
+import socket, json
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('', 7301))
+data, addr = s.recvfrom(65535)
+print(json.loads(data))
+```
+
+Expected output includes `product=MCOS`, `auth=none`, `trust=lan`, and the live gateway URL.
 
 ---
 
-## 9. Verification flow
+## Instance ID and DNS-SD label
+
+Every MCOS host gets a stable `instanceName` written into `mcos.config.json` on first run. This value is used as the DNS-SD instance label so multiple MCOS hosts on the same LAN do not collide.
+
+Override to a recognizable name:
+
+```powershell
+$cfg = Invoke-RestMethod http://localhost:7300/api/config
+$cfg.instanceName = 'mcos-eng-lab-1'
+Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/config `
+  -Body ($cfg | ConvertTo-Json -Depth 12 -Compress) -ContentType 'application/json'
+Restart-Service MasterControlOrchestrationServer
+```
+
+After restart, peers browse `mcos-eng-lab-1._mcos._tcp.local`.
+
+---
+
+## Firewall requirements
+
+| Traffic | Protocol / Port | Profile |
+| --- | --- | --- |
+| mDNS (DNS-SD) | UDP 5353 inbound | Private, Domain |
+| UDP beacon | UDP 7301 inbound | Private, Domain |
+| MCP gateway | TCP 8080 inbound | Private, Domain |
+| Admin surface | TCP 7300 inbound | Private, Domain |
+
+The MSI installer's "Configure Windows Firewall rules" checkbox creates four `MCOS *` rules covering all of the above. If the checkbox was skipped, apply them manually — see [Windows-Firewall-LAN-Mode](Windows-Firewall-LAN-Mode).
+
+> **Warning:** Without inbound UDP 5353, `DnsServiceRegister` sends announcements but peers cannot resolve PTR queries. DNS-SD appears to work from the host but is invisible to LAN peers.
+
+---
+
+## Win32 API path
+
+MCOS uses the following Win32 DNS-SD sequence to register services:
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart TB
-    classDef step fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0a0a,stroke:#ff7a90,color:#ffd2d8;
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-    A[Service running?]:::step --> A1{Get-Service<br/>MasterControlOrchestrationServer}
-    A1 -->|Running| B[Firewall rules?]:::step
-    A1 -->|Stopped| Aerr[Start the service]:::bad
+    Boot[Service startup]:::core
+    Build["Build DNS_SERVICE_INSTANCE\nper service type\n(3 types total)"]:::core
+    TXT["Populate TXT record fields\nfrom live config + gateway state"]:::core
+    Reg["DnsServiceRegister(\nDNS_SERVICE_INSTANCE,\ncallback, context)"]:::core
+    Running["Service registered\nResponding to mDNS PTR queries"]:::pool
+    Stop["Service shutdown\nDnsServiceDeRegister()"]:::core
 
-    B --> B1{Get-NetFirewallRule<br/>-DisplayName 'MCOS *'}
-    B1 -->|All four present| C[Profile=Private/Domain?]:::step
-    B1 -->|Missing| Berr[Apply manual snippets<br/>or reinstall MSI with checkbox on]:::bad
-
-    C --> C1{Get-NetConnectionProfile}
-    C1 -->|Private or Domain| D[DNS-SD broadcasting?]:::step
-    C1 -->|Public| Cerr[Reclassify network<br/>or bind to LAN-only NIC]:::bad
-
-    D --> D1{Resolve-DnsName<br/>_mcos._tcp.local}
-    D1 -->|PTR returned| E[Discovery doc?]:::step
-    D1 -->|Empty| Derr[Check Win32 DnsServiceRegister<br/>error in service-events.jsonl]:::bad
-
-    E --> E1{Invoke-RestMethod<br/>http://host:7300/.well-known/mcos.json}
-    E1 -->|JSON returned| Done([LAN discovery healthy]):::good
-    E1 -->|Connection refused| Eerr[Bind address wrong<br/>or service not listening]:::bad
+    Boot --> Build
+    Build --> TXT
+    TXT --> Reg
+    Reg --> Running
+    Running --> Stop
 ```
+
+The registration callback updates the MCOS internal discovery state. If `DnsServiceRegister` fails (e.g. Bonjour service not running on the host), MCOS logs the error to `runtime/events.jsonl` and continues — the UDP beacon remains active as the fallback.
 
 ---
 
-## 10. Cross-references
+## Troubleshooting discovery
 
-- **Schema** → [`docs/implementation/schemas/discovery-document.schema.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/schemas/discovery-document.schema.json)
-- **Discovery contract** → [`docs/implementation/MCP-GATEWAY-DISCOVERY-CONTRACT.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/MCP-GATEWAY-DISCOVERY-CONTRACT.md)
-- **Firewall rules** → [Windows Firewall and LAN Mode](Windows-Firewall-LAN-Mode)
-- **Dashboard panel** → [Dashboard](Dashboard) §Discovery
-- **Onboarding paths the discovery doc points to** → [Onboarding](Onboarding)
+| Symptom | Likely cause | Check |
+| --- | --- | --- |
+| `dns-sd -B` returns nothing | UDP 5353 blocked or service not running | `Get-Service MasterControlOrchestrationServer`; check firewall |
+| PTR resolves but SRV fails | Instance ID collision with another mDNS host | Check `instanceName` in config; rename if needed |
+| `GET /api/discovery` returns 200 but peer cannot browse | Public network profile active | `Get-NetConnectionProfile`; reclassify to Private |
+| UDP beacon not received on peer | UDP 7301 blocked or `beaconEnabled=false` | Check firewall rule; verify `cfg.discovery.beaconEnabled` |
+| TXT shows `gateway=mcpjungle` | Stale DNS-SD registration from pre-v0.11.0 | Restart MCOS service to re-register with updated TXT |
+| `/.well-known/mcos.json` returns wrong IP | Multi-homed host; auto-detect picked wrong NIC | Set `activeProfile.preferredBindAddress` to the correct LAN IP |
+
+See [Troubleshooting](Troubleshooting) for the full discovery diagnosis chain.
+
+---
+
+## Related pages
+
+[Onboarding](Onboarding) · [Configuration](Configuration) · [LAN-Clients](LAN-Clients) · [Gateway](Gateway) · [Windows-Firewall-LAN-Mode](Windows-Firewall-LAN-Mode) · [Architecture](Architecture) · [Troubleshooting](Troubleshooting)

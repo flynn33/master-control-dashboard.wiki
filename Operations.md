@@ -1,313 +1,298 @@
 # Operations
 
-![toolchain](https://img.shields.io/badge/toolchain-VS2026%20%2B%20MSVC%20v145-00f6ff?style=flat-square)
-![build](https://img.shields.io/badge/build-CMake%20%2B%20MSBuild-00aacc?style=flat-square)
-![validated](https://img.shields.io/badge/validated-Win11%20%2B%20Server%202022-1cf2c1?style=flat-square)
-![lifecycle](https://img.shields.io/badge/lifecycle-preflight%20%E2%86%92%20uninstall-5a00e8?style=flat-square)
-![scripts](https://img.shields.io/badge/scripts-PowerShell-031018?style=flat-square)
+> **Type:** Runbook · **Audience:** Build engineers, release operators · **Version:** `v0.11.0-alpha.1` · **Time:** ~12 min full pipeline run
 
-> **Build, validate, package, install, upgrade, repair, uninstall.**
-> Every operation listed here is also exercised by the deployment acceptance harness in `scripts/`.
-> Run from the repo root in an elevated PowerShell session.
+Complete build-to-package pipeline for MCOS: cmake configure, MSBuild compilation, ctest, Forsetti compliance, cmake install staging, and WiX 5 MSI packaging. All steps run from the repo root in an **elevated PowerShell session**. The current release artifact is `MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi` (23 MB), built from tip `94cad65`.
 
 ---
 
-## 1. Lifecycle map
+## Full pipeline flowchart
 
 ```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef warn fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
 
-    Build[1. Build]:::accent --> Test[2. Test + Forsetti check]:::accent
-    Test --> Stage[3. Stage cmake --install]:::accent
-    Stage --> Pack[4. Package MSI + ZIP]:::accent
-    Pack --> Pre[5. Preflight on target]:::good
-    Pre --> Inst[6. Install]:::accent
-    Inst --> Val[7. Validate]:::good
-    Val --> Up[8. Upgrade]:::warn
-    Up --> Rep[9. Repair]:::warn
-    Rep --> UnIns[10. Uninstall]:::warn
+    A["cmake --preset release\nconfigure + version stamp"]:::core
+    B["cmake --build build\\release\nMSBuild Release config"]:::core
+    C["ctest --test-dir build\\release\n--output-on-failure"]:::core
+    D["check-mastercontrol-forsetti.ps1\ncompliance gate"]:::gov
+    E["cmake --install build\\release\n--prefix dist\\release\nstaging tree"]:::core
+    F["Package-MasterControl\nOrchestrationServer.ps1\n-Preset release -Version ver"]:::core
+    G["installer\\Build-Msi.ps1\nWiX 5.0.2 build"]:::core
+    H["dist\\packages\\release\\\n*.msi + *.zip"]:::pool
+
+    FAIL1["Fix test regression\nnever retry to manufacture pass"]:::bad
+    FAIL2["Fix manifests or\nactivation list"]:::bad
+
+    A --> B --> C
+    C -->|fail| FAIL1
+    C -->|pass| D
+    D -->|fail| FAIL2
+    D -->|pass| E --> F --> G --> H
 ```
-
-The first four steps run on the build machine. The last six run on the target host (often the same machine).
 
 ---
 
-## 2. Local build & validation
+## 1. Prerequisites
 
-### Configure
+| Requirement | Details |
+|-------------|---------|
+| Visual Studio 18 2026 (VS18) | Generator `Visual Studio 18 2026`; MSVC v145 toolset |
+| `VCPKG_ROOT` set | `CMakeLists.txt` throws at configure time if unset |
+| WiX 5.0.2 | `dotnet tool install --global wix --version 5.0.2` |
+| WiX extensions | `WixToolset.UI.wixext` + `WixToolset.Util.wixext` at 5.0.2 |
+| Elevated PowerShell | Required for cmake install and service operations |
 
 ```powershell
-cmake --preset debug
-# or for release
-cmake --preset release
+# Verify toolchain
+& "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" `
+    -latest -property installationVersion
+# Expect: 18.x
+
+# Verify WiX
+wix --version
+# Expect: 5.0.2
 ```
 
-The presets live in `CMakePresets.json` and pin the generator (`Visual Studio 18 2026`), the toolchain (MSVC v145), and the binary-cache directory.
+`Resolve-MasterControlToolchain.ps1` performs vswhere-based VS18 discovery. It accepts Community, BuildTools, and Enterprise editions. Paths are never hardcoded.
 
-### Build
+---
+
+## 2. Configure
 
 ```powershell
-cmake --build build\debug --config Debug
-# or
+cmake --preset release     # for packaging / release gate
+cmake --preset debug       # for development
+```
+
+Presets live in `CMakePresets.json`. They pin the generator (`Visual Studio 18 2026`), the MSVC v145 toolset, and the binary-cache directory. `CMakeLists.txt` reads `VERSION.json` at configure time and writes `MasterControlVersion.h`. Running configure without a clean build directory is safe — cmake detects changed inputs.
+
+---
+
+## 3. Build
+
+```powershell
 cmake --build build\release --config Release
+
+# Development hot-patch via cmake target
+cmake --build --preset debug --target DEPLOY_LOCAL_LIVE
+
+# Or the PowerShell helper directly
+scripts\Deploy-LocalLive.ps1 -RelaunchShell
 ```
 
-### Test
-
-```powershell
-ctest --test-dir build\debug -C Debug --output-on-failure
-```
-
-The suite runs `MasterControlOrchestrationServerTests` plus the Forsetti compliance pass.
-
-### Forsetti compliance check
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-mastercontrol-forsetti.ps1
-```
-
-Validates manifests, protected-set entries, default activation list, contract registrations, and CLU profile schema.
-
-```mermaid
-flowchart LR
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0008,stroke:#FF2D55,color:#FFC0CB;
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-
-    Cmake[cmake --preset]:::accent --> Build[cmake --build]:::accent
-    Build --> Test[ctest]:::accent
-    Test --> Forsetti[check-mastercontrol-forsetti.ps1]:::accent
-    Forsetti --> Pass[✓ ready to package]:::good
-    Forsetti --> Fail[✗ fix manifests / activation list]:::bad
-```
+`DEPLOY_LOCAL_LIVE` / `Deploy-LocalLive.ps1 -RelaunchShell` both stop the service, copy new binaries to the live install path (`C:\Program Files\Master Control Orchestration Server\`), restart the service, and relaunch the WinUI shell. Both require Admin.
 
 ---
 
-## 3. Staging & packaging
-
-### Stage installable payload
+## 4. Test
 
 ```powershell
-cmake --install build\debug --config Debug --prefix dist\debug
-# or release
-cmake --install build\release --config Release --prefix dist\release
+ctest --test-dir build\release -C Release --output-on-failure
 ```
 
-Output: bootstrapper, service host, WinUI shell, browser dashboard assets, Forsetti manifests, CLU profile, and the platform gateway descriptors.
+The suite runs `MasterControlOrchestrationServerTests`. If any test fails, fix the regression — **do not retry to manufacture a pass**. The CI gate requires natural success on the build commit. The current suite has 4 test cases covering JSON strictness and query-param parsing.
 
-### Build a release bundle
+---
+
+## 5. Forsetti compliance check
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass `
-  -File scripts\Package-MasterControlOrchestrationServer.ps1 `
-  -Preset release
+    -File scripts\check-mastercontrol-forsetti.ps1
 ```
 
-Output is dropped under `dist\packages\release\`:
+Validates module manifests, protected-set entries, default activation list, contract registrations, and CLU profile schema. Required before every release. Wired into CI as `forsetti-compliance.yml`.
 
-| Artifact | Purpose |
-| --- | --- |
-| `MasterControlOrchestrationServer-<v>-win-x64.msi` | Standard interactive installer |
-| `MasterControlOrchestrationServer-<v>-win-x64.zip` | Silent / portable payload |
-| `bundle\` | Unpacked staging tree the MSI assembles from |
-| `MasterControlBootstrapper.exe` | Lifecycle engine (preflight/install/etc) |
-| `START-HERE.txt`, `INSTALL.txt` | Operator guidance |
+```mermaid
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart LR
+    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+
+    F["check-mastercontrol-forsetti.ps1"]:::core
+    F -->|"zero violations"| OK["Ready to package"]:::pool
+    F -->|"violations"| FIX["Fix manifests or activation list\nthen re-run"]:::bad
+```
+
+Forsetti module IDs checked: `com.mastercontrol.environment-discovery`, `com.mastercontrol.host-telemetry`, `com.mastercontrol.runtime-inventory`, `com.mastercontrol.configuration`, `com.mastercontrol.command-logic-unit`, `com.mastercontrol.gateway-windows`, `com.mastercontrol.governance-windows`, `com.mastercontrol.beacon-gateway`, `com.mastercontrol.dashboard-ui` and others. Full list in the script.
 
 ---
 
-## 4. Install entry points
-
-| Entry point | When to use | Privilege |
-| --- | --- | --- |
-| **`MasterControlOrchestrationServer-<v>-win-x64.msi`** | Standard interactive Windows install — the supported operator-facing installer. | Elevated |
-| **`MasterControlBootstrapper.exe install`** | Scripted install from a packaged payload. | Elevated |
-| **ZIP + manual extract** | Air-gapped or audit-mandated environments. Pair with the bootstrapper for service registration. | Elevated for service registration |
-
-### Lifecycle subcommands
-
-The bootstrapper exposes the full lifecycle:
+## 6. Stage installable payload
 
 ```powershell
-MasterControlBootstrapper.exe preflight
-MasterControlBootstrapper.exe install   --source dist\packages\release\<bundle-name>
-MasterControlBootstrapper.exe validate
-MasterControlBootstrapper.exe upgrade   --source dist\packages\release\<bundle-name>
-MasterControlBootstrapper.exe repair
-MasterControlBootstrapper.exe uninstall --purge-data:false
+cmake --install build\release --config Release --prefix dist\release
 ```
 
+Output: bootstrapper, service host, WinUI shell, browser dashboard assets (`resources/web/`), Forsetti manifests, CLU profile, platform gateway descriptors, and the `share\claude-plugins\mcos-control\` plugin tree.
+
+> **Path note:** `cmake --install` writes to `dist\release\` (the CMake install prefix). The live service path is `C:\Program Files\Master Control Orchestration Server\`. These do not auto-reconcile. Use `DEPLOY_LOCAL_LIVE` for development hot-patching, and the MSI for production deployment.
+
+---
+
+## 7. Package MSI and ZIP
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+    -File scripts\Package-MasterControlOrchestrationServer.ps1 `
+    -Preset release `
+    -Version 0.11.0-alpha.1
+```
+
+This script drives the full packaging chain in order:
+
+1. cmake build (if `-SkipBuild` not set)
+2. ctest (if `-SkipTests` not set)
+3. cmake install to staging tree
+4. Bootstrapper preflight on the staged payload
+5. WiX 5.0.2 build via `installer\Build-Msi.ps1`
+6. ZIP assembly
+7. Output to `dist\packages\release\`
+
+Output artifacts:
+
+| Artifact | Description |
+|----------|-------------|
+| `MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi` | Standard installer (23 MB) |
+| `MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.zip` | Portable payload |
+| `bundle\` | Unpacked staging tree |
+| `MasterControlBootstrapper.exe` | Lifecycle engine |
+| `START-HERE.txt`, `INSTALL.txt` | Operator guidance |
+
+### ConvertTo-MsiProductVersion semantics
+
+`installer\Build-Msi.ps1` converts semver tags to the four-part Windows Installer `ProductVersion` format. The script's regex matches two patterns:
+
+| Input format | Output `ProductVersion` |
+|---|---|
+| `0.11.0` (retail) | `0.11.0.0` |
+| `0.11.0-alpha.1` | `0.11.0.1` |
+| `0.11.0-beta.2` | `0.11.0.2` |
+| `0.11.0-rc.7` | `0.11.0.7` |
+
+The regex anchor is `^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-(?:alpha\|beta\|rc)\.(?<build>\d+))?$`. Unknown pre-release prefixes (e.g. `0.11.0-zeta.1`) and malformed inputs (e.g. `0.11.0-alpha` with no ordinal, or `0.11` with no patch) throw `"Unsupported package version format for MSI conversion"`.
+
+> **History:** Pre-`v0.11.0-alpha.1` the regex only accepted `-rc.N`. The first internal alpha cut required this fix; the extended pattern landed in the same PR that produced the alpha MSI.
+
+---
+
+## 8. Known toolchain caveat: Launch-VsDevShell PATH corruption
+
+`Launch-VsDevShell.ps1` mutates `$env:PATH` in-process. On the **third invocation** within the same PowerShell session it drops `System32` from PATH, making `cmd.exe` and system tools unreachable.
+
+**Symptom:** `'cmd' is not recognized as an internal or external command` mid-build, or WiX failing to locate tools.
+
+**Workaround — if build artifacts already exist:**
+
+```powershell
+scripts\Package-MasterControlOrchestrationServer.ps1 `
+    -Preset release `
+    -Version 0.11.0-alpha.1 `
+    -SkipBuild `
+    -SkipTests
+```
+
+`-SkipBuild -SkipTests` bypasses the VsDevShell invocations for the compile and test phases and runs only cmake install and WiX packaging, which do not need the mutated PATH.
+
+**Clean-room fix:** Open a fresh elevated PowerShell session and run the full pipeline from step 1. The corruption only occurs within a session that has already invoked `Launch-VsDevShell.ps1` twice.
+
+---
+
+## 9. Alpha cut sequence (v0.11.0-alpha.1 reference flow)
+
 ```mermaid
-stateDiagram-v2
-    [*] --> Absent
-    Absent --> Preflight: preflight
-    Preflight --> Absent: failures reported
-    Preflight --> Installing: preflight ok
-    Installing --> Installed: install
-    Installed --> Validated: validate
-    Validated --> Installed: ok
-    Installed --> Upgrading: upgrade
-    Upgrading --> Installed: new version
-    Installed --> Repairing: repair
-    Repairing --> Installed: registry / service rebuilt
-    Installed --> Uninstalling: uninstall
-    Uninstalling --> Absent: --purge-data:true
-    Uninstalling --> DataOnly: --purge-data:false
-    DataOnly --> [*]
+%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+sequenceDiagram
+    participant Op as Operator
+    participant Repo as Git Repo
+    participant Build as Build Machine
+    participant Gate as Release Gate
+    participant Dist as dist/packages/release/
+
+    Op->>Repo: merge PHASE-14 Slice A PR
+    Repo->>Gate: CI windows-build-test-package on commit 94cad65
+    Gate-->>Repo: conclusion=success
+    Op->>Repo: bump VERSION.json to 0.11.0
+    Op->>Repo: run Sync-RepositoryVersionBadges.ps1
+    Op->>Repo: hand-fix README multi-line badge block
+    Op->>Build: Package-...ps1 -Preset release -Version 0.11.0
+    Build->>Build: cmake configure + build + ctest
+    Build->>Build: Forsetti compliance check
+    Build->>Build: cmake install staging
+    Build->>Build: WiX 5.0.2 MSI build
+    Build-->>Dist: MasterControlOrchestrationServer-v0.11.0-alpha.1-win-x64.msi
+    Op->>Repo: git tag v0.11.0-alpha.1 + push
+    Gate->>Gate: release.yml verifies same-SHA gate passed
+    Gate-->>Repo: GitHub Release published
 ```
 
 ---
 
-## 5. Deployment scripts
+## 10. Development hot-deploy
+
+For rapid iteration without a full MSI cycle:
+
+```powershell
+# Copy new binaries to live install path and relaunch
+scripts\Deploy-LocalLive.ps1 -RelaunchShell
+
+# Verify after hot-deploy
+Invoke-RestMethod http://127.0.0.1:7300/api/version
+Invoke-RestMethod http://127.0.0.1:7300/api/diagnostics/self-test |
+    Select-Object passed, failed
+```
+
+Hot-deploy does not run ctest or the Forsetti check. Use it for development only. Gate and MSI builds always run the full sequence.
+
+---
+
+## 11. Script reference
 
 | Script | Purpose |
-| --- | --- |
-| `Build-MasterControlOrchestrationServer.ps1` | Configure → build → test → stage local artifacts |
-| `Package-MasterControlOrchestrationServer.ps1` | Build MSI + ZIP + bootstrapper bundle |
-| `Test-MasterControlOrchestrationServerDeployment.ps1` | Acceptance harness for install / validate / upgrade / repair / uninstall |
-| `Compare-MasterControlOrchestrationServerDeploymentReports.ps1` | Diff acceptance reports across hosts |
-| `Invoke-MasterControlOrchestrationServerDeploymentMatrix.ps1` | Drive labelled deployment-matrix runs |
-| `Get-MasterControlOrchestrationServerReleaseReadiness.ps1` | Build a release-readiness markdown report |
-| `check-mastercontrol-forsetti.ps1` | Forsetti compliance gate (also wired into CI) |
-
-Each script self-documents `--help` output. Most accept `-Preset` / `-Source` / `-Output` parameters that mirror the CMake presets.
+|--------|---------|
+| `Package-MasterControlOrchestrationServer.ps1` | Master packaging driver: build + test + install + WiX MSI |
+| `installer\Build-Msi.ps1` | WiX 5 MSI build step (called by Package script) |
+| `Resolve-MasterControlToolchain.ps1` | vswhere-based VS18/v145 discovery |
+| `Deploy-LocalLive.ps1` | Development hot-patch: copy binaries to live install path |
+| `check-mastercontrol-forsetti.ps1` | Forsetti compliance gate |
+| `Sync-RepositoryVersionBadges.ps1` | Sync `VERSION.json` to `README.md`, `vcpkg.json`, 3 `.rc` files |
+| `Get-MasterControlOrchestrationServerReleaseReadiness.ps1` | Release-readiness markdown report |
 
 ---
 
-## 6. Installed runtime surfaces
-
-| Surface | Default location | Purpose |
-| --- | --- | --- |
-| Windows service host | `MasterControlServiceHost.exe` (service name `MasterControlProgram`) | Long-running orchestration runtime |
-| Desktop shell | `MasterControlShell.exe` | Optional WinUI shell (deferred-cleanup state in v0.5.0) |
-| Browser dashboard | `http://127.0.0.1:7300/` on the host | Operator surface — the canonical UI |
-| ProgramData | `%ProgramData%\Master Control Orchestration Server\` | Configuration, logs, exports, sub-agent registrations |
-
-### First-run migration
-
-```mermaid
-flowchart TD
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
-    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-
-    Start[Service start] --> Check{legacy<br/>%ProgramData%\<br/>MasterControlProgram\<br/>exists?}
-    Check -->|no| Skip[skip migration]:::good
-    Check -->|yes| Move[move to canonical path]:::accent
-    Move --> Ok{move ok?}
-    Ok -->|yes| Done[continue startup]:::good
-    Ok -->|no| Fall[fall back to legacy path<br/>(read-only)]:::accent
-```
-
-Operators can manually relocate after first start by copying contents and restarting; the service prefers the canonical path when both exist.
-
----
-
-## 7. Standard operator flow
-
-```mermaid
-flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    A[Build]:::accent --> B[Package]:::accent
-    B --> C[Install on target]:::accent
-    C --> D[Verify service<br/>+ browser + shell]:::accent
-    D --> E[Run deployment<br/>acceptance harness]:::accent
-    E --> F[Tag release<br/>+ update VERSION.json]:::accent
-    F --> G[Push to GitHub<br/>release artifacts]:::accent
-```
-
-A typical end-to-end on a fresh build host takes ~12 minutes (10 build, 2 acceptance).
-
----
-
-## 8. Verification checklist after install
+## 12. Post-install verification
 
 ```powershell
 # Service running?
 Get-Service MasterControlProgram | Format-List Name, Status, StartType
 
-# Browser reachable?
-curl http://127.0.0.1:7300/api/health
-# expect: { "status": "ok" }
+# API healthy?
+Invoke-RestMethod http://127.0.0.1:7300/api/health
+# expect: { status: "ok" }
 
-# Forsetti modules loaded?
-curl http://127.0.0.1:7300/api/forsetti/modules | jq '.modules | length'
-# expect: 16
+# Health summary — pools and gateway state
+Invoke-RestMethod http://127.0.0.1:7300/api/health/summary | ConvertTo-Json
 
-# CLU profile readable?
-curl http://127.0.0.1:7300/api/clu | jq .doctrine
+# Diagnostics self-test (40 rows, all pass)
+Invoke-RestMethod http://127.0.0.1:7300/api/diagnostics/self-test |
+    Select-Object passed, failed
+# expect: passed=40, failed=0
 
-# Beacon advertising?
-curl http://127.0.0.1:7300/api/beacon | jq .instanceName
+# Pool count
+(Invoke-RestMethod http://127.0.0.1:7300/api/pools).Count
+# expect: 32
 ```
 
-If any of these fail, hit [Troubleshooting](Troubleshooting).
+If any check fails, see [Troubleshooting](Troubleshooting).
 
 ---
 
-## 9. Compatibility notes
+## Related pages
 
-- **Public product name:** Master Control Orchestration Server.
-- **Legacy Windows service name** `MasterControlProgram` is **preserved** across upgrades.
-- **Legacy uninstall registry key** `...\Uninstall\MasterControlProgram` is preserved for upgrades.
-- **Toolchain** is **MSVC v145** (Visual Studio 2026 / VS18). MSVC v143 is not supported — the `<format>` and ranges-based code paths require the newer compiler.
-- **Browser dashboard port** is configurable in `AppConfiguration.browserPort` but defaults to `7300`. Changing it requires a service restart.
-
----
-
-## 10. Backup & restore
-
-The product owns very little persistent state — most of it lives in `%ProgramData%\Master Control Orchestration Server\`:
-
-| Path | Contents | Backup priority |
-| --- | --- | --- |
-| `config\app-configuration.json` | Live runtime config including `lanClients[]` | High |
-| `config\governance-profile.json` | CLU governance profile | High |
-| `exports\` | Generated config bundles, gateway packs | Medium |
-| `logs\` | Service logs, activity history | Low (regenerable) |
-
-```powershell
-# Backup
-$ts = Get-Date -Format yyyyMMdd-HHmmss
-Compress-Archive `
-  -Path "$env:ProgramData\Master Control Orchestration Server\config" `
-  -DestinationPath "$env:USERPROFILE\Desktop\mcos-config-$ts.zip"
-
-# Restore (service stopped first)
-Stop-Service MasterControlProgram
-Expand-Archive -Path mcos-config-<ts>.zip -DestinationPath "$env:ProgramData\Master Control Orchestration Server\" -Force
-Start-Service MasterControlProgram
-```
-
----
-
-## 11. Common operator FAQ
-
-> **Q: Can I run two MCOS instances on one host?**
-> Not on the default ports. Change `browserPort` and `beaconPort` in the second instance's `app-configuration.json` and use a separate ProgramData path.
-
-> **Q: Does the service auto-start at boot?**
-> Yes — startup type is `Automatic` after install. Change with `Set-Service MasterControlProgram -StartupType Manual` if you want operator-driven start.
-
-> **Q: How do I upgrade in place without losing LAN client records?**
-> Use `MasterControlBootstrapper.exe upgrade --source <new-bundle>`. Configuration migration runs on first start of the new version; LAN clients are preserved.
-
-> **Q: Where do I see what version is installed?**
-> ```powershell
-> (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MasterControlProgram").DisplayVersion
-> ```
-> or hit `/api/health` — the response includes `version`.
-
-> **Q: How do I uninstall but keep my LAN client configuration?**
-> `MasterControlBootstrapper.exe uninstall --purge-data:false`. Re-install later picks up the existing `app-configuration.json`.
-
----
-
-## 12. See also
-
-- [Infrastructure](Infrastructure) — deployment shape, target hosts, ports, persistence
-- [Automation](Automation) — the three GitHub Actions workflows that protect the repo
-- [Versions](Versions) — release history and rationale
-- [Troubleshooting](Troubleshooting) — when something goes wrong
-- [Architecture](Architecture) — what's running once the service is up
+[Release-Gate](Release-Gate) · [Versions](Versions) · [Maintenance](Maintenance) · [Daily-Operations](Daily-Operations) · [Troubleshooting](Troubleshooting) · [Architecture](Architecture) · [Packaging-and-Gateway-Binary](Packaging-and-Gateway-Binary)
