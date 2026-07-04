@@ -1,352 +1,33 @@
 # Worker Pools
 
-> **Type:** Reference · **Audience:** Operators provisioning and managing MCOS backends · **Version:** v0.11.0-alpha.1
+![phase](https://img.shields.io/badge/landed-PHASE--06%20%2B%20PHASE--07-00aacc?style=flat-square)
+![supervision](https://img.shields.io/badge/containment-Job%20Object-1cf2c1?style=flat-square)
+![lifecycle](https://img.shields.io/badge/states-7-00f6ff?style=flat-square)
+![routing](https://img.shields.io/badge/routing-sticky%20%2B%20least--loaded-5a00e8?style=flat-square)
 
-A **Managed Endpoint Pool** is the fundamental unit of backend capacity in MCOS. Each pool groups one or more instances of an MCP server or sub-agent process under a common logical URL. The lease router picks an instance per incoming request — sticky for stateful sessions, least-loaded for stateless — and triggers scale-out when every ready instance is at capacity. Process containment is enforced by Win32 Job Objects: when MCOS terminates for any reason, the OS reaps the entire worker tree atomically.
-
-As of v0.11.0-alpha.1 MCOS manages **32 pools**: 25 MCP server pools and 7 sub-agent pools, serving **126 tools** in aggregate.
-
----
-
-## Pool concept
-
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart LR
-    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
-    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
-
-    Client[AI client]:::ext
-    GW[MCP Gateway :8080/mcp]:::core
-    LR[LeaseRouter]:::core
-
-    subgraph Pool[ManagedEndpointPool - one logical URL]
-        direction TB
-        I1["Instance 1\npid=AAAA  Ready"]:::pool
-        I2["Instance 2\npid=BBBB  Ready"]:::pool
-        I3["Instance 3\nSpawning..."]:::pool
-    end
-
-    Cfg["mcos.config.json\npools array"]:::store
-
-    Client -->|POST /mcp| GW
-    GW --> LR
-    LR --> Pool
-    Cfg -.->|definition| Pool
-```
-
-One logical pool, one gateway registration. Internal instances are invisible to AI clients — they see a single endpoint that delivers any of the pool's aggregated tools.
+The fabric MCOS supervises behind the gateway. A **Managed Endpoint Pool** is a group of MCP-server or sub-agent instances under one supervisor with a stable logical URL. The lease router picks an instance per incoming request — sticky for stateful sessions, least-loaded for stateless — and triggers same-type scale-out when every Ready instance is at capacity.
 
 ---
 
-## 7-state instance lifecycle
+## How to add a managed pool
 
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-stateDiagram-v2
-    direction LR
-    [*] --> Provisioning : POST /api/pools\npool definition stored
-    Provisioning --> Starting : scale trigger\nor POST /api/pools/id/scale
-    Starting --> Ready : stdio handshake\nor HTTP health probe 200
-    Starting --> Quarantined : spawn failure
-    Ready --> Draining : POST /api/pools/id/drain
-    Ready --> Stopping : service shutdown\nor pool remove
-    Draining --> Stopping : all leases released\nor drainTimeoutSeconds elapsed
-    Draining --> Quarantined : 3+ consecutive crashes during drain
-    Stopping --> Terminated : process reaped by Job Object
-    Quarantined --> Starting : backoff window elapsed
-    Quarantined --> Terminated : operator removes pool
-    Terminated --> [*]
-```
-
-| State | Telemetry severity | Notes |
-| --- | --- | --- |
-| `Provisioning` | `info` | Pool definition stored; no instances spawned |
-| `Starting` | `info` | `CreateProcessW` called; awaiting handshake or probe |
-| `Ready` | `info` | Instance accepting leases; health probe passing |
-| `Draining` | `warn` | No new leases; existing sticky leases complete |
-| `Quarantined` | `error` | 3+ consecutive crashes; backoff timer active |
-| `Stopping` | `warn` | Graceful shutdown in progress |
-| `Terminated` | `info` | Process reaped; Job Object closed |
-
-> **Note (v0.10.21+):** Severity `warn`-or-higher telemetry events persist to `runtime/events.jsonl`. Quarantine events always produce a persisted record. `info` stays in-memory-only to keep disk-write rate low.
-
----
-
-## Process supervision — Job Object containment
-
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-sequenceDiagram
-    autonumber
-    participant Op as Operator
-    participant Sup as WorkerSupervisor
-    participant Win32 as Windows kernel
-    participant Job as Job Object
-    participant Worker as Worker process
-
-    Op->>Sup: POST /api/pools/id/scale
-    Sup->>Win32: CreateJobObjectW
-    Win32-->>Sup: hJobObject
-    Sup->>Job: SetInformationJobObject(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
-    Sup->>Win32: CreateProcessW(executable, CREATE_SUSPENDED, lpEnvironment)
-    Win32-->>Sup: PROCESS_INFORMATION
-    Sup->>Job: AssignProcessToJobObject(hJobObject, hProcess)
-    Sup->>Win32: ResumeThread(hThread)
-
-    note over Sup,Worker: state transitions to Starting
-
-    alt stdio transport
-        Sup->>Worker: read stdout for MCP handshake
-        Worker-->>Sup: protocol ready signal
-    else streamable_http transport
-        loop every healthProbe.intervalMs
-            Sup->>Worker: GET healthProbe.path
-            Worker-->>Sup: 200 OK
-        end
-    end
-
-    note over Sup: state transitions to Ready
-    note over Sup,Job: MCOS shutdown closes hJobObject.\nOS kills entire worker process tree atomically.
-```
-
-Source: `WorkerSupervisor::startInstanceLocked` in `src/MasterControlApp/MasterControlRuntime.cpp`. FORBIDDEN-CONTRACT §2.1a: `CreateProcessW` is called only from this site and `NativeHttpSysGatewayAdapter`. The `lpEnvironment` block is built from `GetEnvironmentStringsW()` merged with `pool.template_.environment` overrides (v0.10.21 fix — pre-v0.10.21 silently passed `nullptr`).
-
----
-
-## Lease routing — 4-step decision
-
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart TD
-    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
-
-    Start([acquireLease\npoolId, sessionId, stateful]):::core
-    S1{Step 1\nSticky lookup\nsessionId in map?}:::core
-    Return1[Return existing lease\nNever re-bind mid-session]:::pool
-    S2{Step 2\nLeast-loaded ready instance\nactiveLeases below max?}:::core
-    BindLeast[Bind new lease to that instance]:::pool
-    S3{Step 3\nscaleUpOnce poolId\nbelow maxInstances?}:::core
-    Spawn[Supervisor spawns instance\nstate to Starting]:::core
-    Wait[Probe loop to Ready]:::core
-    BindNew[Bind new lease to fresh instance]:::pool
-    S4[Step 4\nFail honestly\nLeaseState=Failed\nHTTP 503 + Retry-After]:::bad
-
-    Start --> S1
-    S1 -->|hit, lease active| Return1
-    S1 -->|miss| S2
-    S2 -->|found| BindLeast
-    S2 -->|all at capacity| S3
-    S3 -->|yes, spawn| Spawn
-    Spawn --> Wait
-    Wait --> BindNew
-    S3 -->|no, at maxInstances| S4
-
-    Return1 --> Done([Active EndpointLease])
-    BindLeast --> Done
-    BindNew --> Done
-```
-
-| Step | Rule |
-| --- | --- |
-| **Step 1 — sticky** | If `sessionId` maps to an active lease on a `Ready` instance, return that lease. Hot-migration mid-session is forbidden by FORBIDDEN-CONTRACT §2.4. |
-| **Step 2 — least-loaded** | Among `Ready` instances, pick the one with fewest active leases below `maxActiveLeasesPerInstance`. Draining instances are skipped. |
-| **Step 3 — scale-out** | If all `Ready` instances are at capacity and the pool is below `maxInstances`, call `scaleUpOnce(poolId)`. Bind the new lease to the freshly spawned instance. |
-| **Step 4 — fail honestly** | At `maxInstances` with all instances saturated, return `LeaseState::Failed`. Never invent capacity that does not exist (ADR-002 §9). |
-
----
-
-## Quarantine and backoff
-
-An instance enters `Quarantined` after **3 or more consecutive crashes** within a supervision window. The supervisor records the sequence in telemetry (severity=error, persisted per v0.10.21) and enters a backoff window before allowing a respawn attempt.
-
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-sequenceDiagram
-    autonumber
-    participant Sup as WorkerSupervisor
-    participant Tel as TelemetryAggregator
-    participant Inst as Instance
-
-    Inst->>Sup: process exits (crash 1)
-    Sup->>Tel: event: pool-instance-failed, severity=warn
-    Sup->>Inst: respawn attempt
-
-    Inst->>Sup: process exits (crash 2)
-    Sup->>Tel: event: pool-instance-failed, severity=error
-    Sup->>Inst: respawn attempt
-
-    Inst->>Sup: process exits (crash 3)
-    Sup->>Tel: event: pool-instance-quarantined, severity=error
-    note over Sup: state=Quarantined\nbackoff timer starts
-
-    note over Sup: backoff window elapses
-    Sup->>Inst: respawn attempt
-    note over Sup: state=Starting
-```
-
-Quarantine surfaces in:
-
-- `GET /api/pools/{poolId}` — `instances[].state = "Quarantined"`
-- Telemetry stream — `event.kind = "pool-instance-quarantined"` with crash count
-- WinUI Shell — pool card shows amber quarantine badge
-
-To manually clear quarantine and force an immediate respawn:
-
-```powershell
-Invoke-RestMethod -Method POST http://localhost:7300/api/pools/<poolId>/scale
-```
-
----
-
-## Pool definition reference
-
-### Top-level fields
-
-| Field | Type | Notes |
-| --- | --- | --- |
-| `poolId` | string | Stable identifier used in all routes and telemetry |
-| `kind` | `mcp-server` or `sub-agent` | Determines lease semantics and dashboard grouping |
-| `logicalMcpUrl` | string | Stable URL registered with the gateway for this pool |
-| `template` | object | Spawn template — see below |
-| `scalePolicy` | object | Instance count bounds and saturation thresholds |
-| `drainPolicy` | object | Graceful drain behavior |
-| `healthProbe` | object | Probe spec (HTTP or stdio) |
-
-### `template` fields
-
-| Field | Notes |
-| --- | --- |
-| `executable` | Absolute Windows path to the worker binary (`npx.cmd`, `cmd.exe`, or direct executable) |
-| `args` | Array of command-line arguments passed at spawn |
-| `workingDirectory` | Working directory for the spawned process |
-| `environment` | Object of env vars merged onto inherited environment block (v0.10.21+) |
-| `transport` | `stdio` or `streamable_http` |
-
-> **Note (v0.10.21):** The `template.environment` block is now correctly propagated to the spawned process via a merged environment block. Earlier releases silently dropped custom environment variables — verify any pool that relies on env vars by inspecting `/api/pools/{id}` after a scale trigger.
-
-### `scalePolicy` fields
-
-| Field | Default | Notes |
-| --- | --- | --- |
-| `minInstances` | `0` | `0` = manual scale only; `1` = keep one warm |
-| `maxInstances` | `4` | Hard upper bound; lease router returns 503 at this limit |
-| `maxActiveLeasesPerInstance` | `8` | Saturation threshold per instance |
-| `scaleOutQueueWaitMs` | `1500` | Wait before triggering scale-out |
-| `scaleInIdleSeconds` | `120` | Idle time before an excess instance is reclaimed |
-
-### `drainPolicy` fields
-
-| Field | Default | Notes |
-| --- | --- | --- |
-| `drainStickySessions` | `true` | Allow existing sticky leases to complete on a Draining instance |
-| `drainTimeoutSeconds` | `30` | Hard ceiling on graceful drain; force-terminated after timeout |
-| `routeNewSessionsToReplacement` | `true` | New stateful sessions skip Draining instances |
-
-### `healthProbe` fields
-
-| Field | Default | Notes |
-| --- | --- | --- |
-| `path` | `/health` | HTTP path for `streamable_http` transport; ignored for stdio |
-| `transport` | — | `streamable_http` or empty (stdio reads stdout handshake) |
-| `intervalMs` | `5000` | Probe interval |
-| `timeoutMs` | `1500` | Per-probe timeout |
-| `unhealthyThreshold` | `3` | Consecutive failures before instance marked Failed |
-
----
-
-## Pool catalog — v0.11.0-alpha.1
-
-### 25 MCP server pools
-
-| Pool ID | Transport | Notes |
-| --- | --- | --- |
-| `mcp-filesystem` | stdio | `@modelcontextprotocol/server-filesystem` via npx |
-| `mcp-memory` | stdio | `@modelcontextprotocol/server-memory` via npx |
-| `mcp-sequential-thinking` | stdio | `@modelcontextprotocol/server-sequential-thinking` via npx |
-| `mcp-everything` | stdio | `@modelcontextprotocol/server-everything` via npx |
-| `mcp-sqlite` | stdio | Direct path: `C:\WINDOWS\system32\config\systemprofile\AppData\Roaming\npm\mcp-server-sqlite-npx.cmd` |
-| `mcp-git` | stdio | Git operations |
-| `mcp-github` | stdio | GitHub API integration |
-| `mcp-fetch` | stdio | HTTP fetch tool |
-| `mcp-puppeteer` | stdio | Browser automation |
-| `mcp-brave-search` | stdio | Brave Search API |
-| `mcp-google-maps` | stdio | Maps integration |
-| `mcp-aws-kb-retrieval` | stdio | AWS Knowledge Base retrieval |
-| `mcp-gitlab` | stdio | GitLab integration |
-| `mcp-sentry` | stdio | Sentry error tracking |
-| `mcp-slack` | stdio | Slack integration |
-| `mcp-postgres` | stdio | PostgreSQL client |
-| `mcp-redis` | stdio | Redis client |
-| `mcp-mongodb` | stdio | MongoDB client |
-| `mcp-docker` | stdio | Docker management |
-| `mcp-kubernetes` | stdio | Kubernetes management |
-| `mcp-linear` | stdio | Linear issue tracker |
-| `mcp-notion` | stdio | Notion integration |
-| `mcp-jira` | stdio | Jira integration |
-| `mcp-time` | stdio | Time and timezone tools |
-| `mcp-weather` | stdio | Weather data |
-
-> **Note (v0.10.19):** The `mcp-sqlite` pool uses a direct absolute path to the SYSTEM-account npm-globally-installed binary rather than resolving through `npx.cmd`. This is required because the SYSTEM-account binary is not on the standard `%PATH%` during service-level spawn. If SQLite tools are missing from the tool catalog, verify this path exists on the host.
-
-### 7 sub-agent pools
-
-| Pool ID | Role |
-| --- | --- |
-| `architect` | Architecture and design reasoning |
-| `forge` | Code generation and build automation |
-| `nexus` | Cross-agent coordination and routing |
-| `recon` | Research, search, and information gathering |
-| `scribe` | Documentation and text generation |
-| `sentinel` | Security audit and policy enforcement |
-| `watchtower` | Monitoring, alerting, and anomaly detection |
-
----
-
-## HTTP route catalog
-
-All routes are on the admin listener (`:7300`).
-
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/pools` | List all pools with current instance states |
-| `GET` | `/api/pools/{poolId}` | Single pool detail with instances |
-| `POST` | `/api/pools` | Upsert pool definition (stores only; does not spawn) |
-| `POST` | `/api/pools/{poolId}/scale` | Ensure `minInstances` are running |
-| `POST` | `/api/pools/{poolId}/drain` | Initiate graceful drain |
-| `POST` | `/api/pools/{poolId}/remove` | Remove pool definition and reap instances |
-| `POST` | `/api/pools/{poolId}/leases` | Acquire a lease manually (testing) |
-| `POST` | `/api/leases/{leaseId}/release` | Release a lease |
-| `GET` | `/api/pools/{poolId}/leases` | Active leases on this pool |
-| `GET` | `/api/pools/{poolId}/saturation` | Saturation snapshot |
-
----
-
-## Operator workflows
-
-### Add a pool
-
-`POST /api/pools` stores the definition; a follow-up scale call spawns instances.
+Use `POST /api/pools` from PowerShell or the dashboard. The body is the full `ManagedEndpointPool` JSON; field-by-field reference is in [Configuration](Configuration) § `pools`.
 
 ```powershell
 $body = @{
-  poolId        = 'mcp-filesystem'
+  poolId        = 'mcos-shell-tools'
   kind          = 'mcp-server'
-  logicalMcpUrl = 'http://0.0.0.0:8080/mcp/filesystem'
+  logicalMcpUrl = 'http://0.0.0.0:8080/mcp/shell'
   template      = @{
-    executable       = 'C:\Program Files\nodejs\npx.cmd'
-    args             = @('-y', '@modelcontextprotocol/server-filesystem', "$env:USERPROFILE\Documents")
-    workingDirectory = $env:USERPROFILE
+    executable       = 'C:\Program Files\my-mcp-shell\my-mcp-shell.exe'
+    args             = @('--port', '18443')
+    workingDirectory = ''
     environment      = @{}
-    transport        = 'stdio'
+    transport        = 'stdio'   # or 'streamable_http'
   }
   scalePolicy   = @{
     minInstances               = 1
-    maxInstances               = 3
+    maxInstances               = 4
     maxActiveLeasesPerInstance = 8
     scaleOutQueueWaitMs        = 1500
     scaleInIdleSeconds         = 120
@@ -355,55 +36,361 @@ $body = @{
 
 Invoke-RestMethod -Method POST -Uri http://localhost:7300/api/pools `
   -ContentType 'application/json' -Body $body
-
-# Trigger spawn
-Invoke-RestMethod -Method POST http://localhost:7300/api/pools/mcp-filesystem/scale
 ```
 
-Wait for `Ready` state:
+`POST /api/pools` is upsert. Re-running the same body modifies the existing pool definition.
+
+**Two-step contract.** Registering a pool stores its definition only — it does **not** auto-spawn instances. Force the supervisor to honor `minInstances` with an explicit follow-up:
+```powershell
+Invoke-RestMethod -Method POST http://localhost:7300/api/pools/mcos-shell-tools/scale
+```
+
+The supervisor spawns instances under Job Objects. Each transitions `Configured → Starting → Ready` (or `Failed`). Confirm via dashboard → **Pools**, or:
 
 ```powershell
-Invoke-RestMethod http://localhost:7300/api/pools/mcp-filesystem |
-  Select-Object -ExpandProperty instances |
-  Format-Table instanceId, state, processId -AutoSize
+Invoke-RestMethod http://localhost:7300/api/pools/mcos-shell-tools |
+  ConvertTo-Json -Depth 6
 ```
 
-### Drain and remove
+### Field guidance — JSON shape that the runtime actually accepts
 
-```powershell
-# Drain — lets active leases finish, blocks new ones
-Invoke-RestMethod -Method POST http://localhost:7300/api/pools/mcp-filesystem/drain
+The wire shape uses these field names verbatim. Earlier copies of this page had drifted (e.g. `executablePath`, `arguments`) — the runtime accepts only the names below.
 
-# Wait for Draining -> Terminated, then remove definition
-Start-Sleep -Seconds 35
-Invoke-RestMethod -Method POST http://localhost:7300/api/pools/mcp-filesystem/remove
-```
-
-### Scale a pool
-
-```powershell
-# Scale up — triggers scaleUpOnce for each instance below minInstances
-Invoke-RestMethod -Method POST http://localhost:7300/api/pools/mcp-filesystem/scale
-```
-
-### Check saturation
-
-```powershell
-Invoke-RestMethod http://localhost:7300/api/pools/mcp-filesystem/saturation | ConvertTo-Json
-```
-
-| Flag | Meaning | Action |
-| --- | --- | --- |
-| `atSaturation: true` | All Ready instances at `maxActiveLeasesPerInstance` | Monitor; next request triggers scale-out |
-| `scaleOutTriggered: true` | At least one scale-up occurred in the saturation window | No action required; observable signal |
-| `atMaxInstances: true` | Pool cannot grow further; new leases return 503 | Raise `maxInstances` or accept the failure |
+| Field | When to set what |
+|---|---|
+| `kind` | `mcp-server` for generic backends; `sub-agent` for purpose-built specialized backends |
+| `logicalMcpUrl` | Stable URL for this pool. The lease router routes requests to one instance behind it. |
+| `template.executable` | Worker executable. Three accepted forms: an **absolute path** (used only if it exists), a **relative path containing a directory separator** (resolved against the service working directory), or a **bare command name** such as `npx.cmd` or `node`, resolved via Windows PATH search (`SearchPathW`) with `.exe`/`.cmd`/`.bat` probing when no extension is given. Resolution failures fail the instance with a diagnostic naming the executable. |
+| `template.args` | Array of command-line args passed at spawn. For `.cmd`/`.bat` workers MCOS launches through `cmd.exe /s /c` (required for spaced install paths); args containing cmd control characters (`&` `\|` `<` `>` `^`) are **rejected** with a clear instance diagnostic because cmd would interpret them as command syntax. `%VAR%` text is allowed but remains subject to cmd expansion. |
+| `template.workingDirectory` | CWD for the spawned process |
+| `template.environment` | Object — extra env vars merged onto the inherited block |
+| `template.transport` | `stdio` or `streamable_http` |
+| `scalePolicy.minInstances` | `0` for opt-in (manual scale only); `1` to keep one warm; higher for hot-warm baselines |
+| `scalePolicy.maxInstances` | Upper bound — the supervisor will not exceed this even under saturation |
+| `scalePolicy.maxActiveLeasesPerInstance` | When every Ready instance hits this, the next lease triggers same-type scale-out |
+| `scalePolicy.scaleOutQueueWaitMs` | Max time the lease router waits before triggering scale-out under saturation |
+| `scalePolicy.scaleInIdleSeconds` | Idle threshold before an excess instance is reclaimed |
+| `drainPolicy.drainStickySessions` (default `true`) | If `true`, lets sticky leases finish on a draining instance before reaping it |
+| `drainPolicy.drainTimeoutSeconds` (default `30`) | Hard ceiling on graceful drain |
+| `drainPolicy.routeNewSessionsToReplacement` (default `true`) | New stateful sessions skip the Draining instance |
+| `template.healthProbe.path` | HTTP path for `http` probe transports; ignored for stdio |
+| `template.healthProbe.transport` | `http`, `stdio_handshake`, or `none` |
+| `template.healthProbe.intervalMs` (default `5000`) | How often the supervisor probes the worker |
+| `template.healthProbe.timeoutMs` (default `1500`) | Per-probe timeout |
+| `template.healthProbe.unhealthyThreshold` (default `3`) | Consecutive failures before the instance is marked Failed |
 
 ---
 
-## Drain sequencing
+## How to scale, drain, and remove
+
+### Scale to minInstances
+```powershell
+Invoke-RestMethod -Method POST http://localhost:7300/api/pools/<poolId>/scale
+```
+Or click **Scale to min** on the pool card.
+
+### Drain
+```powershell
+Invoke-RestMethod -Method POST http://localhost:7300/api/pools/<poolId>/drain
+```
+Or click **Drain** on the pool card.
+
+What happens:
+- Every instance moves to `Draining`.
+- Existing sticky leases keep routing to their bound instance until they release.
+- New stateless leases route to non-draining Ready instances elsewhere.
+- As leases drain to zero, instances move to `Stopped`.
+
+Hot-migration is forbidden — a stateful session never gets re-bound to a different instance mid-flight.
+
+### Remove
+```powershell
+Invoke-RestMethod -Method POST http://localhost:7300/api/pools/<poolId>/remove
+```
+Removes the pool definition from the configuration file. The supervisor reaps any running instances under Job Object closure.
+
+---
+
+## How to inspect lease activity
+
+```powershell
+# Active leases on a pool
+Invoke-RestMethod http://localhost:7300/api/pools/<poolId>/leases |
+  Format-Table leaseId, sessionId, instanceId, state, acquiredAtUtc -AutoSize
+
+# Saturation snapshot
+Invoke-RestMethod http://localhost:7300/api/pools/<poolId>/saturation |
+  ConvertTo-Json
+```
+
+Saturation flags:
+| Flag | Meaning | Operator action |
+|---|---|---|
+| `atSaturation: true` | Every Ready instance hit `maxActiveLeasesPerInstance` | Watch — next request triggers scale-out |
+| `scaleOutTriggered: true` | At least one scale-up happened during the saturation window | None — observable signal |
+| `atMaxInstances: true` | Pool can't grow further; new leases fail honestly | Either bump `maxInstances` or accept the failure |
+
+Dashboard surface: each pool card on the **Pools** destination renders these flags inline.
+
+---
+
+## How to acquire / release a lease manually
+
+Most operators don't do this — the gateway acquires leases on behalf of AI client requests automatically. Useful for testing.
+
+```powershell
+# Acquire — the runtime takes sessionId + sessionType. sessionType=stateful
+# binds the session sticky to the instance for the lifetime of the lease;
+# sessionType=stateless lets the next call route to whatever's least-loaded.
+$body = @{
+  sessionId   = 'test-sess-1'
+  sessionType = 'stateful'
+} | ConvertTo-Json
+$lease = Invoke-RestMethod -Method POST `
+  -Uri http://localhost:7300/api/pools/mcos-shell-tools/leases `
+  -ContentType 'application/json' -Body $body
+$lease | ConvertTo-Json
+
+# Release
+Invoke-RestMethod -Method POST "http://localhost:7300/api/leases/$($lease.leaseId)/release"
+```
+
+If the pool is at `maxInstances` and saturated, the lease comes back with `state: failed` and a status message — that's the honest-fail behavior from the four-step rule.
+
+---
+
+## Reference
+
+### 1. Type model
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+classDiagram
+    class ManagedEndpointPool {
+        +string poolId
+        +EndpointPoolKind kind
+        +string displayName
+        +string logicalMcpUrl
+        +EndpointTemplate template
+        +ScalePolicy scalePolicy
+        +DrainPolicy drainPolicy
+        +vector~EndpointInstance~ instances
+        +string createdAtUtc
+        +string updatedAtUtc
+        +string quarantinedUntilUtc
+    }
+
+    class EndpointTemplate {
+        +string executable
+        +vector~string~ args
+        +string workingDirectory
+        +map~string,string~ environment
+        +string transport
+        +HealthProbeSpec healthProbe
+    }
+
+    class ScalePolicy {
+        +int minInstances
+        +int maxInstances
+        +int maxActiveLeasesPerInstance
+        +int scaleOutQueueWaitMs
+        +int scaleInIdleSeconds
+    }
+
+    class DrainPolicy {
+        +int drainTimeoutSeconds
+        +bool drainStickySessions
+        +bool routeNewSessionsToReplacement
+    }
+
+    class HealthProbeSpec {
+        +string transport
+        +string path
+        +int intervalMs
+        +int timeoutMs
+        +int unhealthyThreshold
+    }
+
+    class EndpointInstance {
+        +string instanceId
+        +string poolId
+        +EndpointInstanceState state
+        +uint32 processId
+        +bool supervised
+        +string startedAtUtc
+        +string lastTransitionAtUtc
+        +string statusMessage
+        +WorkerTelemetry telemetry
+    }
+
+    class EndpointLease {
+        +string leaseId
+        +string poolId
+        +string instanceId
+        +string sessionId
+        +LeaseState state
+        +string acquiredAtUtc
+        +string releasedAtUtc
+        +string statusMessage
+        +string clientIpAddress
+        +string clientType
+    }
+
+    class WorkerTelemetry {
+        +int activeLeases
+        +int queueDepth
+        +int inflightCalls
+        +double cpuPercent
+        +double memoryMbytes
+        +string lastProbedAtUtc
+        +string lastHealthMessage
+    }
+
+    ManagedEndpointPool *-- EndpointTemplate
+    ManagedEndpointPool *-- ScalePolicy
+    ManagedEndpointPool *-- DrainPolicy
+    EndpointTemplate *-- HealthProbeSpec
+    ManagedEndpointPool *-- "*" EndpointInstance
+    EndpointInstance *-- WorkerTelemetry
+    EndpointLease ..> EndpointInstance : binds to
+```
+
+All types live in [`include/MasterControl/MasterControlModels.h`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/include/MasterControl/MasterControlModels.h). JSON shape conforms to [`docs/implementation/schemas/managed-endpoint-pool.schema.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/schemas/managed-endpoint-pool.schema.json).
+
+The ManagedEndpointPool struct uses `template_` as the C++ field name (avoiding the reserved word) and maps it to the schema's `template` JSON key via explicit `to_json` / `from_json`. This is a documented gotcha — see `mcos-memory.get_file_annotations` for the file-level note.
+
+---
+
+## 2. Lifecycle (seven states)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Configured: pool registered<br/>(POST /api/pools)
+    Configured --> Starting: scaleUp trigger or operator action
+    Starting --> Ready: probe says healthy
+    Starting --> Failed: spawn or probe failure
+    Ready --> Busy: lease acquired
+    Busy --> Ready: lease released
+    Ready --> Draining: drainPool()
+    Busy --> Draining: drainPool()
+    Draining --> Stopped: lease count = 0
+    Failed --> Stopped: terminal
+    Ready --> Stopped: shutdownAll()
+    Busy --> Stopped: shutdownAll()
+    Stopped --> [*]
+```
+
+The seven states (`Configured`, `Starting`, `Ready`, `Busy`, `Draining`, `Failed`, `Stopped`) are the contract from PHASE-06. `testEndpointInstanceStateAllSevenLifecycleStates` pins each slug.
+
+---
+
+## 3. Worker Supervisor — process containment
+
+The supervisor spawns each instance under a Windows Job Object so the host's lifecycle reaps the worker tree atomically.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Op as Operator
+    participant Supervisor as WorkerSupervisor
+    participant Win32 as Windows kernel
+    participant Job as Job Object
+    participant Worker as Worker process
+
+    Op->>Supervisor: POST /api/pools/{id}/scale
+    Supervisor->>Win32: CreateJobObjectW
+    Supervisor->>Job: SetInformationJobObject(KILL_ON_JOB_CLOSE)
+    Supervisor->>Win32: CreateProcessW(template.exe, CREATE_SUSPENDED)
+    Win32-->>Supervisor: PROCESS_INFORMATION
+    Supervisor->>Job: AssignProcessToJobObject
+    Supervisor->>Win32: ResumeThread
+
+    note over Supervisor,Worker: state -> Starting
+
+    loop Health probe every healthProbe.intervalSeconds
+        Supervisor->>Worker: GET healthProbe.path
+        Worker-->>Supervisor: 200 OK
+    end
+
+    note over Supervisor: state -> Ready
+
+    note over Supervisor,Worker: When MCOS shuts down,<br/>closing hJobObject<br/>kills the worker tree.
+```
+
+Source: `WorkerSupervisor::startInstanceLocked` in [`src/MasterControlApp/MasterControlRuntime.cpp`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/src/MasterControlApp/MasterControlRuntime.cpp). FORBIDDEN-CONTRACT §2.1a forbids `CreateProcessW` outside this site and the gateway adapter.
+
+---
+
+## 4. Lease router — four-step selection
+
+The lease router is the request-time gate between the gateway and the pool. PHASE-07 / FORBIDDEN-CONTRACT §2.4 lock its rule.
+
+```mermaid
+flowchart TB
+    classDef step fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef warn fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
+    classDef bad fill:#1a0a0a,stroke:#ff7a90,color:#ffd2d8;
+
+    Start([acquireLease<br/>poolId, sessionId, stateful])
+    Start --> S1{Step 1<br/>Sticky lookup<br/>sessionId in map?}:::step
+    S1 -->|hit, lease still active| Return1[Return existing lease<br/>NEVER re-bind]:::good
+    S1 -->|miss| S2{Step 2<br/>Least-loaded ready instance<br/>activeLeases &lt; max?}:::step
+    S2 -->|found| BindLeast[Bind new lease to that instance]:::good
+    S2 -->|all at capacity| S3{Step 3<br/>scaleUpOnce poolId<br/>under maxInstances?}:::step
+    S3 -->|yes| Spawn[Supervisor spawns instance<br/>state -> Starting]:::warn
+    Spawn --> Wait[Probe loop transitions Ready]
+    Wait --> BindNew[Bind new lease to fresh instance]:::good
+    S3 -->|no, at maxInstances| S4[Step 4<br/>Fail honestly<br/>LeaseState = Failed]:::bad
+
+    BindLeast --> Done([Active EndpointLease])
+    BindNew --> Done
+    Return1 --> Done
+```
+
+| Step | What it does |
+|---|---|
+| **Step 1 — sticky** | If a `sessionId` already maps to an active lease, return that lease verbatim. Hot-migration to a different instance is forbidden by FORBIDDEN-CONTRACT §2.4. |
+| **Step 2 — least-loaded** | Among Ready instances (Draining is skipped), pick the one with fewest active leases under `maxActiveLeasesPerInstance`. |
+| **Step 3 — scale-out** | If every Ready instance is at capacity and the pool is below `maxInstances`, call `scaleUpOnce(poolId)`. Bind the new lease to the freshly spawned instance. |
+| **Step 4 — fail honestly** | At `maxInstances` with everyone saturated, return `LeaseState::Failed` with a clear status message. ADR-002 §9: do not invent capacity that does not exist. |
+
+---
+
+## 5. Saturation observability
+
+The dashboard's Pools panel renders one card per pool with utilization, lease count, and saturation flags. Backed by `/api/pools/{poolId}/saturation`:
+
+```json
+{
+  "poolId": "mcos-shell-tools",
+  "instanceCount": 3,
+  "readyInstanceCount": 2,
+  "drainingInstanceCount": 1,
+  "activeLeaseCount": 5,
+  "queueDepth": 0,
+  "atSaturation": true,
+  "scaleOutTriggered": true,
+  "atMaxInstances": false
+}
+```
+
+Three boolean flags drive operator attention:
+
+| Flag | Means | Color in dashboard |
+|---|---|---|
+| `atSaturation` | Every Ready instance is at `maxActiveLeasesPerInstance` | Warning (yellow) |
+| `scaleOutTriggered` | At least one scale-up happened during the saturation window | Info (blue) |
+| `atMaxInstances` | Pool can no longer grow; new leases get `LeaseState::Failed` | Bad (red) |
+
+`queueDepth` is honest: it is `0` until PHASE-08 telemetry feeds real backpressure data into the field. ADR-002 §9.
+
+---
+
+## 6. Drain semantics
+
+`drainPool()` marks every instance in the pool `Draining`. The lease router skips Draining instances when picking least-loaded — but **existing sticky leases stay**. New stateful sessions route to non-draining instances. Existing stateful sessions complete on their original instance.
+
+```mermaid
 sequenceDiagram
     autonumber
     participant Op as Operator
@@ -412,40 +399,164 @@ sequenceDiagram
     participant InstD as Draining instance
     participant InstR as Ready instance
 
-    Op->>Sup: POST /api/pools/id/drain
+    Op->>Sup: POST /api/pools/{id}/drain
     Sup->>InstD: state = Draining
-    Sup-->>Op: 200 drain initiated
+    Sup-->>Op: 200 (drain initiated)
 
-    par Existing sticky leases complete on InstD
-        InstD->>InstD: process requests for held leases
-    and New sessions route to InstR
-        Lease->>InstR: acquireLease (skips Draining instances)
+    note over Lease,InstD: Existing sticky leases on InstD<br/>continue to route there
+
+    par Existing session keeps using InstD
+        InstD->>InstD: process requests for sticky leases
+    and New session arrives
+        Op->>Lease: acquireLease(new session)
+        Lease->>InstR: bind new lease (skips InstD)
     end
 
-    note over InstD: Lease count reaches 0 OR drainTimeoutSeconds elapses
-    InstD->>Sup: transition Stopping to Terminated
+    note over InstD: As leases drain to zero,<br/>instance transitions to Stopped.
 ```
 
-Stateful sessions are never yanked mid-flight. `routeNewSessionsToReplacement=true` (default) means new stateful sessions immediately bind to a non-draining instance.
+Stateful clients are not yanked. Stateless clients transition gracefully.
 
 ---
 
-## Telemetry event catalog
+## 7. HTTP routes
 
-Every supervisor lifecycle transition emits a telemetry event accessible from `GET /api/events` (SSE) or `GET /api/diagnostics/events`.
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/api/pools` | All pools |
+| `GET` | `/api/pools/{poolId}` | One pool with current instances |
+| `POST` | `/api/pools` | Upsert pool definition |
+| `POST` | `/api/pools/{poolId}/scale` | Force ensure `minInstances` |
+| `POST` | `/api/pools/{poolId}/drain` | Drain |
+| `POST` | `/api/pools/{poolId}/remove` | Remove pool definition |
+| `POST` | `/api/pools/{poolId}/leases` | Acquire a lease |
+| `POST` | `/api/leases/{leaseId}/release` | Release a lease |
+| `GET` | `/api/pools/{poolId}/leases` | Active leases on this pool |
+| `GET` | `/api/pools/{poolId}/saturation` | Saturation snapshot |
 
-| Event kind | Trigger | Persisted |
-| --- | --- | --- |
-| `pool-instance-started` | Instance transitions Starting to Ready | no (info) |
-| `pool-instance-failed` | Probe threshold exceeded; transitioning to Quarantined | yes (error) |
-| `pool-instance-quarantined` | 3+ consecutive crashes detected | yes (error) |
-| `pool-instance-respawned` | Quarantine backoff elapsed; new spawn attempt | no (info) |
-| `pool-instance-terminated` | Job Object closed; process reaped | no (info) |
-| `pool-scale-out` | Lease router triggered `scaleUpOnce` | no (info) |
-| `pool-scale-in` | Idle instance reclaimed after `scaleInIdleSeconds` | no (info) |
+The dashboard's Pools panel (PHASE-09) consumes all of these.
 
 ---
 
-## Related pages
+## 8. Default policy is safe
 
-[Gateway](Gateway) · [Configuration](Configuration) · [Telemetry-and-Activity](Telemetry-and-Activity) · [Sub-Agents](Sub-Agents) · [Architecture](Architecture) · [Windows-Firewall-LAN-Mode](Windows-Firewall-LAN-Mode) · [Troubleshooting](Troubleshooting) · [API-Reference](API-Reference)
+`buildDefaultConfiguration()` creates **no pools** by default. Operators must explicitly register a pool via `POST /api/pools` before any backend runs. This is ADR-002 §9: "no fake live infrastructure."
+
+`testManagedPoolEmptyByDefault` pins this — empty list of pools when the runtime first comes up; nothing auto-spawns.
+
+---
+
+## 9. Cross-references
+
+- **Gateway integration (single logical server per pool)** → [Gateway](Gateway) §5
+- **Sticky-session contract** → [ADR-002 §8](ADR-002-gateway-first-mcp-realignment) + FORBIDDEN-CONTRACT §2.4
+- **Pool admin via dashboard** → [Dashboard](Dashboard) §Pools
+- **Honest queueDepth** → ADR-002 §9, [Telemetry and Activity](Telemetry-and-Activity)
+- **Schema** → [`docs/implementation/schemas/managed-endpoint-pool.schema.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/schemas/managed-endpoint-pool.schema.json)
+
+---
+
+## 10. Verified working examples (npx-based MCP servers)
+
+The official Model Context Protocol reference servers from `@modelcontextprotocol/*` install through `npx` on demand and run as stdio MCP servers — no API keys, no separate install, no config beyond a working directory. The recipes below have been exercised end-to-end against a fresh MCOS install and confirmed to spawn under the supervisor and accept leases.
+
+**Prerequisites:**
+- Node.js on PATH (the supervisor will spawn `C:\Program Files\nodejs\npx.cmd`).
+- The Windows Firewall rules from [Windows Firewall and LAN Mode](Windows-Firewall-LAN-Mode) (the four `MCOS *` rules).
+
+**Recipe — register all four official MCP servers as `mcp-server` pools, then trigger spawn:**
+```powershell
+$base = 'http://localhost:7300'
+$npx  = 'C:\Program Files\nodejs\npx.cmd'
+$cwd  = $env:USERPROFILE
+
+$pools = @(
+  @{ id='mcp-filesystem';          pkg='@modelcontextprotocol/server-filesystem';          extraArgs=@("$env:USERPROFILE\Documents") },
+  @{ id='mcp-memory';              pkg='@modelcontextprotocol/server-memory';              extraArgs=@() },
+  @{ id='mcp-everything';          pkg='@modelcontextprotocol/server-everything';          extraArgs=@() },
+  @{ id='mcp-sequential-thinking'; pkg='@modelcontextprotocol/server-sequential-thinking'; extraArgs=@() }
+)
+
+foreach ($p in $pools) {
+  $body = @{
+    poolId        = $p.id
+    kind          = 'mcp-server'
+    logicalMcpUrl = "http://0.0.0.0:8080/mcp/$($p.id -replace '^mcp-','')"
+    template      = @{
+      executable       = $npx
+      args             = @('-y', $p.pkg) + $p.extraArgs
+      workingDirectory = $cwd
+      environment      = @{}
+      transport        = 'stdio'
+    }
+    scalePolicy   = @{
+      minInstances               = 1
+      maxInstances               = 2
+      maxActiveLeasesPerInstance = 4
+      scaleOutQueueWaitMs        = 1500
+      scaleInIdleSeconds         = 180
+    }
+  } | ConvertTo-Json -Depth 6
+  Invoke-RestMethod "$base/api/pools" -Method POST -Body $body -ContentType 'application/json'
+  Invoke-RestMethod "$base/api/pools/$($p.id)/scale" -Method POST -Body '{}' -ContentType 'application/json'
+}
+```
+
+Wait ~30 seconds for the first `npx -y` to pull the package, then read the roster:
+```powershell
+Invoke-RestMethod "$base/api/pools" |
+  ForEach-Object { foreach ($i in $_.instances) { "{0,-25} {1,-12} pid={2}" -f $_.poolId, $i.state, $i.processId } }
+```
+
+Each instance should land in `state=ready` with a Win32 PID.
+
+**Recipe — same packages registered as `sub-agent` pools (lease semantics differ; same protocol underneath):**
+```powershell
+$subagents = @(
+  @{ id='subagent-coordinator'; pkg='@modelcontextprotocol/server-everything';            role='coordinator'   },
+  @{ id='subagent-memorian';    pkg='@modelcontextprotocol/server-memory';                role='memory-keeper' },
+  @{ id='subagent-thinker';     pkg='@modelcontextprotocol/server-sequential-thinking';   role='thinker'       }
+)
+foreach ($s in $subagents) {
+  $body = @{
+    poolId        = $s.id
+    kind          = 'sub-agent'
+    logicalMcpUrl = "http://0.0.0.0:8080/agents/$($s.id -replace '^subagent-','')"
+    template      = @{
+      executable       = $npx
+      args             = @('-y', $s.pkg)
+      workingDirectory = $cwd
+      environment      = @{ AGENT_ROLE = $s.role }
+      transport        = 'stdio'
+    }
+    scalePolicy   = @{
+      minInstances               = 1
+      maxInstances               = 2
+      maxActiveLeasesPerInstance = 2
+      scaleOutQueueWaitMs        = 2500
+      scaleInIdleSeconds         = 180
+    }
+  } | ConvertTo-Json -Depth 6
+  Invoke-RestMethod "$base/api/pools" -Method POST -Body $body -ContentType 'application/json'
+  Invoke-RestMethod "$base/api/pools/$($s.id)/scale" -Method POST -Body '{}' -ContentType 'application/json'
+}
+```
+
+**Smoke-test the lease router after spawn:**
+```powershell
+foreach ($id in @('mcp-filesystem','mcp-memory','mcp-everything','mcp-sequential-thinking',
+                  'subagent-coordinator','subagent-memorian','subagent-thinker')) {
+  $body = @{ sessionId = "smoke-$id"; sessionType = 'stateless' } | ConvertTo-Json
+  $lease = Invoke-RestMethod "$base/api/pools/$id/leases" -Method POST -Body $body -ContentType 'application/json'
+  "{0,-25}  leaseId={1}  -> instance={2}" -f $id, $lease.leaseId, $lease.instanceId
+}
+```
+
+If every line prints a `leaseId` and a corresponding `instanceId`, the supervisor + lease router stack is healthy end-to-end. AI clients consuming the gateway path (`http://<host>:8080/mcp/...` or `/agents/...`) inherit the same routing once the in-process HTTP.sys adapter (or any future native gateway) is bound to TCP 8080 — see [Packaging and Gateway Binary](Packaging-and-Gateway-Binary) for the gateway-binary side.
+
+**Cleanup any test pool:**
+```powershell
+Invoke-RestMethod "$base/api/pools/<poolId>/drain" -Method POST -Body '{}' -ContentType 'application/json'
+# wait a few seconds for instances to reach Stopped
+Invoke-RestMethod "$base/api/pools/<poolId>/remove" -Method POST -Body '{}' -ContentType 'application/json'
+```

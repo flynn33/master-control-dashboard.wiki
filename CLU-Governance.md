@@ -1,218 +1,160 @@
 # CLU Governance
 
-> **Type:** Reference + Runbook · **Audience:** LAN AI clients, integration engineers, operators verifying bundle integrity · **Version:** v0.11.0-alpha.1
+![phase](https://img.shields.io/badge/landed-PHASE--05-00aacc?style=flat-square)
+![bundles](https://img.shields.io/badge/platforms-windows%20%E2%80%A2%20macos%20%E2%80%A2%20ios-1cf2c1?style=flat-square)
+![integrity](https://img.shields.io/badge/integrity-sha256-00f6ff?style=flat-square)
+![role](https://img.shields.io/badge/role-distributor%2C%20not%20auth-5a00e8?style=flat-square)
 
-![authority](https://img.shields.io/badge/authority-CLU-00f6ff?style=flat-square)
-![platforms](https://img.shields.io/badge/platforms-Windows%20%E2%80%A2%20macOS%20%E2%80%A2%20iOS-5a00e8?style=flat-square)
-![integrity](https://img.shields.io/badge/integrity-SHA--256-1cf2c1?style=flat-square)
-![role](https://img.shields.io/badge/role-distributor%2C%20not%20auth-ff00d9?style=flat-square)
+CLU (Command Logic Unit) is the **governance distributor and decision module**. It hands LAN AI clients Forsetti-aligned governance bundles (one per platform) and evaluates governance decisions for governed actions. **CLU is not an authentication system** — ADR-002 §1 forbids using it as a per-client app-layer auth gate on the AI-client surface.
 
-The **Command Logic Unit (CLU)** hands LAN AI clients Forsetti-aligned governance bundles — one per platform. Bundles carry machine-readable policy rules, a version identifier, and a SHA-256 checksum so clients can detect tampering or staleness. **CLU is not an authentication system.** ADR-002 §1 forbids using it as an app-layer auth gate on the AI-client surface.
-
-For the operator-side approval queue and the full decision lifecycle, see [Governance](Governance).
+For the operator-side approval queue and the per-client governance posture from ADR-001, see [Governance](Governance).
 
 ---
 
-## Bundle structure
+## 1. Two governance surfaces
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart TB
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+flowchart LR
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef sub fill:#0a1018,stroke:#5A00E8,color:#A8DCFF;
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-    subgraph Bundle[GovernanceBundle JSON document]
-        META["platform: windows | macos | ios
-version: semver string
-timestamp: ISO-8601 UTC
-checksum: SHA-256 hex"]:::accent
-        RULES["rules: string array
-Human-readable Forsetti directives
-e.g. 'All MCP servers are available to LAN clients'"]:::pool
-        MACHINE["machineRules: object
-Action-to-outcome policy hints
-Machine-parseable key-value map"]:::store
-        REFS["forsettiFrameworkVersion: string
-forsettiInstructionsUrl: string
-cluProfileUrl: /api/governance/profile
-decisionsUrl: /api/governance/decisions"]:::gov
+    subgraph AIClient[AI-client governance — gateway-first]
+        Bundles[GovernanceBundleService<br/>per-platform bundle distribution]:::accent
+        Profile[GovernanceProfileSummary]:::accent
+        Decisions[Decision endpoint<br/>per-action evaluator]:::accent
     end
 
-    SRC1[governance-profile.json<br/>resources/clu/]:::accent
-    SRC2[forsetti-instructions JSON<br/>vendored Forsetti]:::store
+    subgraph Operator[Operator governance — ADR-001]
+        Queue[Approval queue<br/>15 governance action kinds]:::sub
+        ProfileSnapshot[Live posture<br/>rules + outcomes]:::sub
+    end
 
-    SRC1 --> Bundle
-    SRC2 --> Bundle
+    AIClients[/Claude Code, Codex, Grok, ChatGPT/]:::good
+    OperatorOps[/Browser dashboard /<br/>WinUI Settings/]:::good
+
+    AIClients -->|"GET /api/governance/bundles/{platform}"| Bundles
+    AIClients -->|"GET /api/governance/profile"| Profile
+    AIClients -->|"GET /api/governance/decisions"| Decisions
+    OperatorOps --> Queue
+    OperatorOps --> ProfileSnapshot
 ```
+
+Each surface stays distinct. AI clients consume governance content as data and apply it client-side. Operators see the same content plus the approval queue for governed actions.
 
 ---
 
-## Download sequence
+## 2. Governance bundle structure
+
+A bundle is a single JSON document handed to a LAN AI client at first connect.
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+classDiagram
+    class GovernanceBundle {
+        +string platform
+        +string forsettiFrameworkVersion
+        +string agenticCodingFrameworkVersion
+        +string cluSchemaVersion
+        +string instructionsMarkdown
+        +nlohmann::json rulesJson
+        +nlohmann::json decisionPolicy
+        +string checksum
+        +string generatedAt
+    }
+```
+
+| Field | Meaning |
+|---|---|
+| `platform` | `windows` / `macos` / `ios` |
+| `forsettiFrameworkVersion` | Read from the vendored Forsetti framework's `forsetti-instructions.json` |
+| `agenticCodingFrameworkVersion` | The Forsetti-Framework-for-Agentic-Coding version being applied |
+| `cluSchemaVersion` | The CLU governance schema version this bundle conforms to |
+| `instructionsMarkdown` | Human-readable Forsetti / agentic-coding instructions; AI clients read this directly |
+| `rulesJson` | Machine-readable rules array — what the client should + should not do |
+| `decisionPolicy` | Per-action decision policy (which actions need operator approval, which auto-approve) |
+| `checksum` | sha256 of the canonical bundle bytes |
+| `generatedAt` | ISO-8601 UTC timestamp |
+
+The checksum lets clients detect bundle drift between releases.
+
+---
+
+## 3. Bundle distribution flow
+
+```mermaid
 sequenceDiagram
-    participant C as LAN AI Client
-    participant OB as Onboarding service
-    participant BK as GovernanceBundleService
-    participant FS as Forsetti sources
+    autonumber
+    participant Client as AI client
+    participant Service as GovernanceBundleService
+    participant Profile as resources/clu/governance-profile.json
+    participant Forsetti as Forsetti-Framework-Windows-main/
 
-    C->>OB: GET /api/onboarding/claude-code
-    OB-->>C: profile.governanceBundleUrl = .../bundles/windows
+    Client->>Service: GET /api/governance/bundles/windows
 
-    Note over C: Client stores bundle URL from profile
+    Service->>Profile: load profile JSON
+    Profile-->>Service: rules, action kinds, decision policy
+    Service->>Forsetti: load forsetti-instructions.json (read-only)
+    Forsetti-->>Service: framework version + instructions
 
-    C->>BK: GET /api/governance/bundles/windows
-    BK->>FS: load governance-profile.json
-    BK->>FS: load forsetti-instructions JSON
-    BK->>BK: SHA-256 over canonical content
-    BK-->>C: GovernanceBundle JSON
-
-    C->>C: verify checksum
-    Note over C: Recompute SHA-256 over bundle<br/>excluding checksum + timestamp fields
-
-    alt checksum matches
-        C->>C: apply governance rules
-    else checksum mismatch
-        C->>C: reject bundle, alert operator
-    end
-
-    opt evaluate a governed action
-        C->>BK: POST /api/governance/decisions
-        BK-->>C: GovernanceEnforcementDecision
-    end
+    Service->>Service: build instructionsMarkdown<br/>+ rulesJson + decisionPolicy
+    Service->>Service: compute sha256 checksum
+    Service-->>Client: GovernanceBundle JSON
 ```
+
+The vendored Forsetti framework is **read-only**. ADR-002 §11 / FORBIDDEN-CONTRACT §5.1 forbid any modification.
 
 ---
 
-## Platform identification
+## 4. CLU is not an authentication system
 
-The runtime runtime hardcodes the platform segment in the onboarding profile to `windows` because MCOS is a Windows-native host. The `<platform>` path segment in the route is still fully enumerated for three reasons:
+ADR-002 §1 is explicit: the LAN AI-client gateway surface uses `auth=none`. CLU governs **what actions are governed** — it does not gate **who is connected**. Trust at the connection level lives at the network layer (firewall + LAN profile).
 
-1. LAN AI clients may themselves run on macOS or iOS and prefer a platform-matching bundle.
-2. The macOS and iOS bundles are generated from the same Forsetti sources with a different `platform` header.
-3. Cross-platform bundle delivery lets a single MCOS instance govern a mixed LAN.
+The operator surface (ADR-001 model) does have per-client authorization via `X-MCOS-Client-Id` middleware + the nine-flag privilege model. CLU evaluates decisions against the operator-visible posture and routes high-impact actions to the approval queue.
 
-| Platform key | Bundle source | Who uses it |
+---
+
+## 5. The dashboard's Governance panel
+
+Three regions:
+
+1. **Posture card** — CLU's current posture (`pass` / `warn` / `blocked`), authority name, last-evaluated timestamp.
+2. **Governance bundles card** — three-tab strip (`windows` / `macos` / `ios`). Each tab shows bundle metadata + a direct `<a download>` link to the bundle JSON. Operators distribute the JSON to AI clients that don't auto-fetch.
+3. **Approvals + decisions** (ADR-001 operator surface) — pending approvals with Approve / Reject buttons; recent decisions with status and reason.
+
+---
+
+## 6. HTTP routes
+
+| Method | Route | Returns |
 |---|---|---|
-| `windows` | governance-profile.json + windows rules | Claude Code on Windows, Codex, Grok, ChatGPT connector, generic MCP |
-| `macos` | same sources + macOS platform field | Claude Code on macOS connecting to a Windows MCOS host |
-| `ios` | same sources + iOS platform field | Mobile AI clients |
-
-> **Unknown platform keys** are rejected at the route layer with 404. `/api/governance/bundles/linux` returns `{"succeeded":false,"errorMessage":"Unknown governance bundle platform 'linux'. Supported: windows, macos, ios."}`.
-
----
-
-## How to fetch a bundle
-
-### From a shell
-
-```powershell
-# Windows host — fetch the Windows bundle
-$bundle = Invoke-RestMethod http://localhost:7300/api/governance/bundles/windows
-$bundle | ConvertTo-Json -Depth 10
-
-# Verify the checksum (PowerShell)
-$raw = Invoke-RestMethod http://localhost:7300/api/governance/bundles/windows |
-    ConvertTo-Json -Depth 10 -Compress
-# Note: canonical verification requires stripping checksum+timestamp fields first.
-# See the full verification procedure in [Governance](Governance).
-```
-
-```bash
-# From a LAN peer (macOS / Linux shell)
-curl -s http://MCOS_HOST:7300/api/governance/bundles/windows | jq .
-
-# Fetch macOS bundle from same MCOS host
-curl -s http://MCOS_HOST:7300/api/governance/bundles/macos | jq .
-```
-
-### From Claude Code (via the MCOS plugin)
-
-```
-/mcos:governance-approve
-```
-
-The `governance-approve` command (plugin v1.0.0) fetches the current bundle and surfaces pending decisions. See [Claude Code Plugin](Claude-Code-Plugin).
+| `GET` | `/api/governance/bundles` | Index of supported platforms |
+| `GET` | `/api/governance/bundles/{platform}` | One `GovernanceBundle` JSON |
+| `GET` | `/api/governance/profile` | `GovernanceProfileSummary` (current posture) |
+| `GET` | `/api/governance/decisions` | Recent decisions snapshot |
+| `GET` | `/api/clu/approvals` | Operator approval queue (ADR-001 operator surface) |
+| `POST` | `/api/clu/approvals/{id}/approve` | Approve a pending action |
+| `POST` | `/api/clu/approvals/{id}/reject` | Reject a pending action |
 
 ---
 
-## Bundle content walkthrough
+## 7. The CLU action-kind taxonomy (ADR-001 operator surface)
 
-```json
-{
-  "platform": "windows",
-  "version": "1.0.0",
-  "timestamp": "2026-05-15T00:00:00Z",
-  "checksum": "a3f9...c2b1",
-  "forsettiFrameworkVersion": "1.0.0",
-  "forsettiInstructionsUrl": "http://MCOS_HOST:7300/api/governance/agentic-edition/manifest",
-  "cluProfileUrl": "http://MCOS_HOST:7300/api/governance/profile",
-  "decisionsUrl": "http://MCOS_HOST:7300/api/governance/decisions",
-  "rules": [
-    "All MCP servers registered with MCOS are available for use by every LAN client.",
-    "All sub-agents registered with MCOS are available for use by every LAN client.",
-    "Creation, modification, and removal of MCP servers and sub-agents are governed by the privileges listed in your client record.",
-    "Autonomous mode (when enabled) allows unlimited creation of MCP servers and sub-agents. All other actions remain privilege-gated.",
-    "Every action is recorded in the MCOS activity stream and evaluated by CLU per Forsetti governance."
-  ],
-  "machineRules": {
-    "pool_add": "privilege_required",
-    "pool_remove": "privilege_required",
-    "pool_scale": "privilege_required",
-    "pool_drain": "privilege_required",
-    "config_change": "operator_approval_required"
-  }
-}
-```
+15 governance action kinds covering:
+
+- LAN client lifecycle (register, enable, disable, delete)
+- Privilege changes
+- MCP server / sub-agent create / modify / remove
+- Module enable / disable
+- Governance policy edits
+
+The full enum lives in `include/MasterControl/MasterControlModels.h` as `GovernanceActionKind`. Provider-era kinds (`ProviderExecution`, `ProviderAutonomyEnable`, `RemoteInstall`) were removed in PHASE-01.
 
 ---
 
-## Profile summary endpoint
+## 8. Cross-references
 
-`GET /api/governance/profile` returns a lightweight summary of CLU's current posture without full bundle content:
-
-```json
-{
-  "forsettiFrameworkVersion": "1.0.0",
-  "platforms": ["windows", "macos", "ios"],
-  "ruleCount": 5,
-  "machineRuleCount": 12,
-  "cluActive": true
-}
-```
-
-Use this as a health probe for governance availability. If `cluActive` is `false`, the `GovernanceBundleService` did not initialize — check that `resources/clu/governance-profile.json` and the vendored Forsetti instructions file are present in the install directory.
-
----
-
-## Forsetti Agentic Edition manifest
-
-The Forsetti Agentic Edition documents are vendored at:
-
-```
-C:\Program Files\Master Control Orchestration Server\share\Forsetti-Agentic-Edition\
-```
-
-`GET /api/governance/agentic-edition/manifest` returns a catalog grouped by document type:
-
-```json
-{
-  "root": "C:\\Program Files\\...\\share\\Forsetti-Agentic-Edition",
-  "policies": ["core/policies/governance.json", ...],
-  "agents": ["agents/mcos-operator.md", ...],
-  "contracts": ["contracts/pool-lifecycle.md", ...],
-  "schemas": ["schemas/governance-bundle.json", ...],
-  "standards": ["standards/naming.md", ...]
-}
-```
-
-Fetch individual documents via `GET /api/governance/agentic-edition/document/<rel-path>`. Path traversal is rejected at the route layer.
-
----
-
-## Related pages
-
-[Governance](Governance) · [Privileges](Privileges) · [Onboarding](Onboarding) · [Architecture](Architecture) · [API Reference](API-Reference) · [LAN Discovery](LAN-Discovery) · [Remote Client](Remote-Client)
+- **Operator approval queue + posture** → [Governance](Governance)
+- **Per-client privilege gates** → [Privileges](Privileges)
+- **Bundle distribution at first connect** → [Onboarding](Onboarding)
+- **Forsetti vendoring rules** → [ADR-002 §11](ADR-002-gateway-first-mcp-realignment) + FORBIDDEN-CONTRACT §5.1
+- **Schema + contract** → [`docs/implementation/CLU-GOVERNANCE-BUNDLE-CONTRACT.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/CLU-GOVERNANCE-BUNDLE-CONTRACT.md)

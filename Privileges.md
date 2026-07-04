@@ -1,228 +1,289 @@
-# Privileges
+# Master Control Orchestration Server — Privileges
 
-> **Type:** Reference · **Audience:** Operators managing client capabilities, integration engineers consuming the client API · **Version:** v0.11.0-alpha.1
+![phase](https://img.shields.io/badge/introduced-Phase%204-00f6ff?style=flat-square)
+![flags](https://img.shields.io/badge/flags-9-00aacc?style=flat-square)
+![default](https://img.shields.io/badge/default-read--only-5a00e8?style=flat-square)
+![enforcement](https://img.shields.io/badge/enforcement-Phase%206-1cf2c1?style=flat-square)
 
-![flags](https://img.shields.io/badge/flags-9-00f6ff?style=flat-square)
-![default](https://img.shields.io/badge/default-all--false%20%28read--only%29-5a00e8?style=flat-square)
-![enforcement](https://img.shields.io/badge/enforcement-403%20on%20missing%20flag-ff00d9?style=flat-square)
-![source](https://img.shields.io/badge/source-include%2FMasterControl%2FLanClient.h-1cf2c1?style=flat-square)
+Privileges are nine flat boolean flags on a `LanClient` record. They control which mutations a client may perform on the shared MCP and sub-agent fabric, plus a small set of administrative capabilities. **Use is never gated** — any authenticated client may list and invoke every entry in the catalog. The flags only govern create / modify / remove and a few server-administration actions.
 
-Privileges are nine flat boolean flags on a `LanClient` record. They control which mutations a LAN AI client may perform on the shared MCP and sub-agent fabric and on MCOS administrative state. **Catalog use is never gated** — any registered LAN client can list and invoke every MCP server and sub-agent in the catalog. The flags govern only creation, modification, removal, and three administrative capabilities.
-
-New clients default to **all false** (read-only) until an operator explicitly grants a flag.
+The default for newly-registered clients is **all false** — read-only until an operator explicitly grants capability.
 
 ---
 
-## The privilege matrix
+## 1. The privilege matrix
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+flowchart TB
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef warn fill:#1f1a08,stroke:#FFC857,color:#ffe0a0;
+
+    subgraph Mcp[MCP server lifecycle]
+        McpCreate[canCreateMcpServers]:::accent
+        McpModify[canModifyMcpServers]:::accent
+        McpRemove[canRemoveMcpServers]:::accent
+    end
+
+    subgraph Sub[Sub-agent lifecycle]
+        SubCreate[canCreateSubAgents]:::accent
+        SubModify[canModifySubAgents]:::accent
+        SubRemove[canRemoveSubAgents]:::accent
+    end
+
+    subgraph Admin[Server administration]
+        Clients[canManageClients]:::warn
+        Modules[canManageModules]:::warn
+        Policy[canChangeGovernancePolicy]:::warn
+    end
+
+    Use[Use of any catalog entry]:::good
+    Use -. "ALWAYS GRANTED" .-> Use
+```
+
+---
+
+## 2. The nine flags
+
+| Flag | Gates | Severity |
+| --- | --- | --- |
+| `canCreateMcpServers` | `POST /api/runtime/mcp-servers` for a new id | low — additive |
+| `canModifyMcpServers` | `POST /api/runtime/mcp-servers` for an existing id | medium — affects shared resource |
+| `canRemoveMcpServers` | `POST /api/runtime/mcp-servers/remove` | medium — destructive |
+| `canCreateSubAgents` | `POST /api/runtime/subagents` for a new id | low |
+| `canModifySubAgents` | `POST /api/runtime/subagents` for an existing id; sub-agent group upserts | medium |
+| `canRemoveSubAgents` | `POST /api/runtime/subagents/remove`; sub-agent group removes | medium |
+| `canManageClients` | every `/api/clients/*` mutation (register, disable, enable, privileges, autonomous-mode, delete) | **HIGH** — escalation surface |
+| `canManageModules` | `POST /api/forsetti/modules/state`; `POST /api/install/{package,repo,zip}` | **HIGH** — runtime composition |
+| `canChangeGovernancePolicy` | `POST /api/clu/approvals/{id}/{approve,reject}`; future profile-edit routes | **HIGH** — overrides CLU rules |
+
+The struct definition lives at [`include/MasterControl/LanClient.h`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/include/MasterControl/LanClient.h):
+
+```cpp
+struct LanClientPrivileges final {
+    bool canCreateMcpServers = false;
+    bool canModifyMcpServers = false;
+    bool canRemoveMcpServers = false;
+    bool canCreateSubAgents = false;
+    bool canModifySubAgents = false;
+    bool canRemoveSubAgents = false;
+    bool canManageClients = false;
+    bool canManageModules = false;
+    bool canChangeGovernancePolicy = false;
+};
+```
+
+---
+
+## 3. How a request is gated
+
+Every mutation route runs **two checks** in order.
+
+```mermaid
 flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+    classDef ok fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef warn fill:#1f1a08,stroke:#FFC857,color:#ffe0a0;
+    classDef bad fill:#1f0a0c,stroke:#FF6A80,color:#ffd0d4;
+    classDef note fill:#031018,stroke:#5A00E8,color:#A8DCFF;
 
-    subgraph MCP[MCP Server flags]
-        C1[canCreateMcpServers]:::pool
-        C2[canModifyMcpServers]:::pool
-        C3[canRemoveMcpServers]:::pool
-    end
+    Req[Mutation request]
+    Resolve[Resolve identity<br/>middleware]:::note
+    PrivCheck{Required privilege<br/>held?}
+    AutonomousBypass{Create AND<br/>autonomousMode?}
+    CLU{CLU.enforceAction}
+    Apply[Handler runs<br/>mutation persisted]:::ok
+    Block403[HTTP 403<br/>privilege missing]:::bad
+    BlockCLU[HTTP 403<br/>CLU rule blocks]:::bad
+    Defer[HTTP 202<br/>RequiresOperatorApproval]:::warn
 
-    subgraph SA[Sub-Agent flags]
-        C4[canCreateSubAgents]:::pool
-        C5[canModifySubAgents]:::pool
-        C6[canRemoveSubAgents]:::pool
-    end
-
-    subgraph Admin[Administrative flags]
-        C7[canManageClients]:::gov
-        C8[canManageModules]:::store
-        C9[canChangeGovernancePolicy]:::gov
-    end
-
-    Client((LAN AI Client)):::accent --> MCP
-    Client --> SA
-    Client --> Admin
+    Req --> Resolve
+    Resolve --> PrivCheck
+    PrivCheck -- no --> AutonomousBypass
+    AutonomousBypass -- yes --> CLU
+    AutonomousBypass -- no --> Block403
+    PrivCheck -- yes --> CLU
+    CLU -- Allow --> Apply
+    CLU -- Block --> BlockCLU
+    CLU -- RequiresOperatorApproval --> Defer
 ```
+
+1. **Privilege gate** ([Phase 6](LAN-Clients) middleware). Returns HTTP 403 with `errorMessage`, `actor`, and `privilege` named on miss.
+2. **CLU enforcement** ([Phase 7](Governance)). Allow / Block / RequiresOperatorApproval.
+
+Privilege checks happen **client-side too**: the [Client Config Bundle](Client-Config-Bundle) ships the privilege snapshot so the agent can see locally what it can and can't do without a wasted round trip.
 
 ---
 
-## Flag definitions
+## 4. Autonomous mode — the only widening mechanism
 
-| Flag | Default | Gates |
-|---|---|---|
-| `canCreateMcpServers` | `false` | `POST /api/runtime/mcp-servers` (new server) |
-| `canModifyMcpServers` | `false` | `POST /api/runtime/mcp-servers` (existing server update) |
-| `canRemoveMcpServers` | `false` | `POST /api/runtime/mcp-servers/remove` |
-| `canCreateSubAgents` | `false` | `POST /api/runtime/subagents` (new sub-agent) |
-| `canModifySubAgents` | `false` | `POST /api/runtime/subagents` (existing update), sub-agent group create/remove |
-| `canRemoveSubAgents` | `false` | `POST /api/runtime/subagents/remove` |
-| `canManageClients` | `false` | `POST /api/clients`, enable/disable, privileges, autonomous-mode, `DELETE /api/clients/<id>` |
-| `canManageModules` | `false` | `POST /api/forsetti/modules/state` |
-| `canChangeGovernancePolicy` | `false` | Reserved — governance profile edit (no public route in v0.11.0-alpha.1) |
+`LanClient::autonomousMode` is a separate axis. When `true` it grants the client unlimited create authority on the **shared fabric only**:
 
-> **Autonomous mode** (`LanClient::autonomousMode`) is a separate axis. When `true`, a client may create MCP servers and sub-agents without holding `canCreateMcpServers` / `canCreateSubAgents`. It does not widen modify, remove, or administrative flags.
+| Action | Without autonomous | With autonomous |
+| --- | --- | --- |
+| Create MCP server | privilege check + CLU | **bypassed** (CLU still blocks on posture) |
+| Create sub-agent | privilege check + CLU | **bypassed** (CLU still blocks on posture) |
+| Modify MCP server | privilege check + CLU | privilege check + CLU |
+| Remove MCP server | privilege check + CLU | privilege check + CLU |
+| Modify sub-agent | privilege check + CLU | privilege check + CLU |
+| Remove sub-agent | privilege check + CLU | privilege check + CLU |
+| Manage clients | privilege check + CLU | privilege check + CLU |
+| Manage modules | privilege check + CLU | privilege check + CLU |
+| Change governance policy | privilege check + CLU defer | privilege check + CLU defer |
+
+Enabling autonomous mode itself is governed by **CLU-C009**: it requires the operator's `canManageClients` privilege **and** the global `aiAutonomyEnabled` flag in `AppConfiguration`. Disabling is always allowed.
+
+```bash
+# Enable autonomous on a client
+curl -X POST http://127.0.0.1:7300/api/clients/alpha/autonomous-mode \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true}'
+```
+
+If `aiAutonomyEnabled = false`, the response is HTTP 403 with `ruleId: "CLU-C009"`. Flip the global flag in `/api/config` first.
 
 ---
 
-## Privilege check decision tree
+## 5. Capability-driven privilege bundles
 
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart TD
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+Common operator patterns. Build one of these as a starting point, then trim or extend per client.
 
-    REQ[Incoming request with X-MCOS-Client-Id header]:::accent
-    LOOKUP{Client found in roster?}:::accent
-    ENABLED{Client enabled?}:::accent
-    READONLY{Read-only route?}:::accent
-    FLAGCHECK{Required privilege flag true?}:::accent
-    AUTOMODE{autonomousMode true AND action is create?}:::pool
-    GOVCHECK{CLU governance allows?}:::pool
-    ALLOW[Proceed - route handler executes]:::pool
-    DENY403[403 Forbidden - missing privilege name in body]:::gov
-    DENY403B[403 Forbidden - disabled client]:::gov
-    DENY404[404 - client not found]:::store
+### Bundle: read-only client
 
-    REQ --> LOOKUP
-    LOOKUP -->|not found| DENY404
-    LOOKUP -->|found| ENABLED
-    ENABLED -->|false| DENY403B
-    ENABLED -->|true| READONLY
-    READONLY -->|yes - GET catalog/telemetry/etc| ALLOW
-    READONLY -->|no - mutation| FLAGCHECK
-    FLAGCHECK -->|true| GOVCHECK
-    FLAGCHECK -->|false| AUTOMODE
-    AUTOMODE -->|yes| GOVCHECK
-    AUTOMODE -->|no| DENY403
-    GOVCHECK -->|allow| ALLOW
-    GOVCHECK -->|block| DENY403
-    GOVCHECK -->|requires_operator_approval| ALLOW
+```json
+{}
 ```
 
-When a privilege check fails, the route returns HTTP 403 with:
+Empty struct (all flags `false`). Client may invoke every MCP server and sub-agent in the catalog but cannot mutate anything. Default for newly-registered clients.
+
+### Bundle: tool author
 
 ```json
 {
-  "succeeded": false,
-  "errorMessage": "Client does not have the canModifyMcpServers privilege."
+  "canCreateMcpServers": true,
+  "canModifyMcpServers": true
 }
 ```
 
----
+Can stand up new MCP servers and adjust ones it created. Cannot remove anything (other clients may still depend on them).
 
-## Route reference
-
-### GET /api/clients/`<id>`/privileges
-
-Returns the `LanClientPrivileges` object for the identified client.
+### Bundle: sub-agent author
 
 ```json
 {
-  "canCreateMcpServers": false,
-  "canModifyMcpServers": true,
-  "canRemoveMcpServers": false,
-  "canCreateSubAgents": false,
-  "canModifySubAgents": false,
-  "canRemoveSubAgents": false,
-  "canManageClients": false,
-  "canManageModules": false,
-  "canChangeGovernancePolicy": false
+  "canCreateSubAgents": true,
+  "canModifySubAgents": true
 }
 ```
 
-Requires the calling client to hold `canManageClients`, or for the request to come from the operator-trusted surface (no `X-MCOS-Client-Id` header = operator fallback context with full access).
+Same shape, applied to the sub-agent catalog.
 
-### POST /api/clients/`<id>`/privileges
-
-Replaces the privilege set for the identified client. The full nine-flag object must be submitted; omitted flags default to `false`.
+### Bundle: trusted operator-equivalent
 
 ```json
 {
   "canCreateMcpServers": true,
   "canModifyMcpServers": true,
-  "canRemoveMcpServers": false,
-  "canCreateSubAgents": false,
-  "canModifySubAgents": false,
-  "canRemoveSubAgents": false,
-  "canManageClients": false,
-  "canManageModules": false,
-  "canChangeGovernancePolicy": false
+  "canRemoveMcpServers": true,
+  "canCreateSubAgents": true,
+  "canModifySubAgents": true,
+  "canRemoveSubAgents": true,
+  "canManageClients": true
 }
 ```
 
-#### v0.10.20 dropped-key diagnostic
+Full lifecycle on the shared fabric **and** can manage other LAN clients. Withholds module management and governance-policy authority — those should stay with the operator.
 
-As of v0.10.20, an unknown top-level key in the POST body produces an additive `droppedKeys` array in the response without rejecting the request:
+### Bundle: autonomous worker
 
 ```json
 {
-  "succeeded": true,
-  "droppedKeys": ["canDoEverything"]
+  "canModifyMcpServers": true,
+  "canRemoveMcpServers": true
 }
 ```
 
-This uses `collectDroppedTopLevelKeys` from `include/MasterControl/JsonStrictness.h`. See [API Reference](API-Reference) for the full dropped-key contract.
+Combined with `autonomousMode = true`, this client builds out the shared fabric without per-create approval but still goes through privilege/CLU on modify and remove.
 
 ---
 
-## Granting privileges from the browser dashboard
+## 6. Decision matrix at a glance
 
-**Browser dashboard:** LAN Identity section → select a client → Privileges card → toggle flags → Save.
+For any incoming request, the matrix below decides outcome. Rows are request types; columns are common privilege configurations.
 
-**WinUI Shell:** LAN Identity deck → client detail → Privileges panel.
+| Request | None | `canCreateMcpServers` only | `canCreateMcpServers` + autonomous | Operator-equivalent |
+| --- | --- | --- | --- | --- |
+| `GET /api/client/mcp-servers` | ✅ allowed | ✅ allowed | ✅ allowed | ✅ allowed |
+| `GET /api/clients` | ✅ allowed | ✅ allowed | ✅ allowed | ✅ allowed |
+| `POST /api/runtime/mcp-servers` (new) | 🚫 403 | ✅ allowed | ✅ allowed | ✅ allowed |
+| `POST /api/runtime/mcp-servers` (existing) | 🚫 403 | 🚫 403 (need modify) | 🚫 403 (autonomous only widens create) | ✅ allowed |
+| `POST /api/runtime/mcp-servers/remove` | 🚫 403 | 🚫 403 | 🚫 403 | ✅ allowed (with `canRemoveMcpServers`) |
+| `POST /api/clients` | 🚫 403 | 🚫 403 | 🚫 403 | ✅ allowed (with `canManageClients`) |
+| `POST /api/forsetti/modules/state` | 🚫 403 | 🚫 403 | 🚫 403 | 🚫 403 (need `canManageModules`) |
+| `POST /api/clu/approvals/{id}/approve` | 🚫 403 | 🚫 403 | 🚫 403 | 🚫 403 (need `canChangeGovernancePolicy`) |
 
-**Direct API (operator surface — no client auth header):**
+Every "allowed" cell still passes through CLU enforcement, which can Block on posture or Defer for `GovernancePolicyChange`.
 
-```powershell
-Invoke-RestMethod -Method POST `
-  -Uri "http://localhost:7300/api/clients/my-claude-client/privileges" `
-  -ContentType "application/json" `
-  -Body '{"canCreateMcpServers":true,"canModifyMcpServers":true,"canRemoveMcpServers":false,"canCreateSubAgents":false,"canModifySubAgents":false,"canRemoveSubAgents":false,"canManageClients":false,"canManageModules":false,"canChangeGovernancePolicy":false}'
+---
+
+## 7. Read-modify-write privilege updates
+
+The privilege endpoint replaces the entire struct, so partial updates need a load-edit-save cycle:
+
+```bash
+HOST=http://127.0.0.1:7300
+ID=alpha
+
+# Load
+curl $HOST/api/clients/$ID | jq '.privileges' > priv.json
+
+# Edit (set canRemoveMcpServers true while preserving the others)
+jq '.canRemoveMcpServers = true' priv.json > priv.new.json
+
+# Save
+curl -X POST $HOST/api/clients/$ID/privileges \
+  -H "Content-Type: application/json" \
+  --data-binary @priv.new.json
+```
+
+The browser dashboard's drawer flow does this implicitly: it loads the current privileges into checkboxes, you tick what you want, and **Save Privileges** posts the resulting struct.
+
+---
+
+## 8. Activity attribution
+
+Every privilege mutation emits `lan-client-privileges-changed` with the actor (operator or another LAN client with `canManageClients`) and the target client id. The change history is visible via `GET /api/activity` or the browser dashboard's Activity destination.
+
+```json
+{
+  "id": "1742",
+  "kind": "lan-client-privileges-changed",
+  "actor": "operator",
+  "target": "claude-code-jdaley-wks",
+  "message": "Updated privileges for LAN client claude-code-jdaley-wks",
+  "timestampUtc": "2026-04-25T17:42:13.812Z"
+}
 ```
 
 ---
 
-## Privilege and autonomous mode interaction
+## 9. Common pitfalls
 
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+> ⚠️ **Atomic replace, not merge.** `POST /api/clients/{id}/privileges` overwrites the whole struct. If you send `{"canCreateMcpServers": true}`, every other flag becomes `false`. Always use the load-edit-save cycle for partial changes.
 
-    CREATE_MCP[Create MCP server]:::gov
-    CREATE_SA[Create sub-agent]:::gov
-    MODIFY[Modify any endpoint]:::gov
-    REMOVE[Remove any endpoint]:::gov
-    MANAGE_C[Manage clients]:::gov
-    MANAGE_M[Manage modules]:::gov
-    CHANGE_G[Change governance policy]:::gov
+> ⚠️ **Autonomous mode doesn't widen modify or remove.** A common assumption is that "autonomous = full power on the catalog." It only widens create. Modify and remove still require the explicit privilege.
 
-    FLAG1[canCreateMcpServers OR autonomousMode]:::pool
-    FLAG2[canCreateSubAgents OR autonomousMode]:::pool
-    FLAG3[canModifyMcpServers / canModifySubAgents]:::accent
-    FLAG4[canRemoveMcpServers / canRemoveSubAgents]:::accent
-    FLAG5[canManageClients]:::accent
-    FLAG6[canManageModules]:::accent
-    FLAG7[canChangeGovernancePolicy]:::accent
+> ⚠️ **Enabling autonomous mode requires global AI autonomy.** CLU-C009 returns HTTP 403 if `aiAutonomyEnabled = false` in `/api/config`. Flip the global first.
 
-    CREATE_MCP --> FLAG1
-    CREATE_SA --> FLAG2
-    MODIFY --> FLAG3
-    REMOVE --> FLAG4
-    MANAGE_C --> FLAG5
-    MANAGE_M --> FLAG6
-    CHANGE_G --> FLAG7
-```
+> ⚠️ **The autonomous bypass skips CLU's privilege check, not its posture check.** A client with autonomous mode in a `posture = blocked` runtime still gets HTTP 403 from CLU.
+
+> ⚠️ **`canManageClients` is escalation-equivalent.** A client with `canManageClients: true` can grant itself any other privilege. Treat it like operator authority.
 
 ---
 
-## Related pages
+## 10. See also
 
-[Governance](Governance) · [CLU Governance](CLU-Governance) · [Onboarding](Onboarding) · [Worker Pools](Worker-Pools) · [Sub-Agents](Sub-Agents) · [API Reference](API-Reference) · [Troubleshooting](Troubleshooting)
+- [LAN Clients](LAN-Clients) — the data model and lifecycle
+- [Client Config Bundle](Client-Config-Bundle) — privileges snapshot delivery
+- [Governance](Governance) — CLU enforcement and approval queue
+- [API Reference](API-Reference#3-lan-client-identity-phase-3--4) — every route's privilege requirement
+- [ADR-001](ADR-001-lan-client-control-plane) — the locked decisions

@@ -1,259 +1,200 @@
 # Dashboard
 
-> **Type:** Reference · **Audience:** Operators · **Version:** v0.11.0-alpha.1
+![phase](https://img.shields.io/badge/landed-PHASE--09-00aacc?style=flat-square)
+![destinations](https://img.shields.io/badge/destinations-11-00f6ff?style=flat-square)
+![surface](https://img.shields.io/badge/surface-browser%20%2B%20WinUI-1cf2c1?style=flat-square)
+![honesty](https://img.shields.io/badge/-1.0%3D%22unavailable%22-5a00e8?style=flat-square)
 
-![shell](https://img.shields.io/badge/WinUI%20Shell-priority%20surface-00f6ff?style=flat-square)
-![browser](https://img.shields.io/badge/browser%20dashboard-LAN%20accessible-5a00e8?style=flat-square)
-![palette](https://img.shields.io/badge/palette-Tron-1cf2c1?style=flat-square)
-![port](https://img.shields.io/badge/admin%20port-7300-ff00d9?style=flat-square)
-
-MCOS ships two operator surfaces that consume the same Admin API on port 7300:
-
-- **WinUI Shell** (`MasterControlShell.exe`) — native WinUI 3 desktop app. The priority surface for operators accessing the host via RDP. Loads directly from the Start Menu or Desktop shortcut. No browser required.
-- **Browser dashboard** (`http://HOST:7300/`) — full-feature Tron-themed web UI served from `share\MasterControlOrchestrationServer\web\`. Accessible from any machine on the LAN.
-
-Both surfaces use the same Tron palette, the same section structure, and the same REST + SSE API. A screenshot of one looks identical in palette and layout to the other.
+The browser dashboard is the canonical operator surface. It exposes eleven destinations covering every system MCOS owns — gateway, pools, telemetry, governance, onboarding, discovery, plus the ADR-001 operator surface. The dashboard's `formatMetric()` helper is the load-bearing rule for honest telemetry: a `-1.0` "unavailable" sentinel never collapses to `0%`.
 
 ---
 
-## Section navigation map
+## 1. The 11 destinations
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-mindmap
-  root((MCOS Dashboard))
-    Overview
-      Gateway status chip
-      Pool summary counts
-      Active leases + client presence
-      Claude Code Control card
-    Gateway
-      NativeHttpSysGatewayAdapter health
-      MCP tool surface listing
-      Lifecycle controls start / stop
-    Pools - Runtime
-      32 managed endpoint pools
-      Per-pool state machine chip
-      Saturation gauge
-      Lease count + instance count
-      Add / drain / scale / remove
-    Clients - Telemetry
-      Heartbeat-driven presence roster
-      Per-client CPU + RAM metrics
-      unavailable sentinel rendering
-    LAN Identity
-      ADR-001 operator client management
-      Privilege flag toggles
-      Autonomous mode toggle
-      Config bundle download
-    Governance - CLU
-      CLU posture indicator
-      Bundle download by platform
-      Pending approval queue
-    Onboarding
-      Per-type profile display
-      Manual copy endpoint + port
-      claude-code / codex / grok / chatgpt / generic
-    Discovery
-      DNS-SD service types
-      TXT record fields
-      Gateway + governance + onboarding URLs
-    Shared Fabric - Runtime
-      Operator endpoint catalog
-      MCP server inventory
-      Sub-agent inventory
-    Activity
-      Live event ring 512 events
-      SSE push channel
-      Severity filter
-    Exports
-      Server-authored config bundles
-      Gateway profile download
-      Manual download first-class
+flowchart TB
+    classDef gw fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef op fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+    classDef tel fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+
+    Overview[Overview<br/>command deck KPIs]:::gw
+    Gateway[Gateway<br/>adapter health + tools]:::gw
+    Pools[Pools<br/>per-pool cards + leases]:::gw
+    Clients[Clients<br/>heartbeat presence roster]:::tel
+    LANIdent[LAN Identity<br/>operator-only ADR-001]:::op
+    Governance[Governance<br/>CLU posture + bundle downloads]:::gw
+    Onboarding[Onboarding<br/>5 client-type profiles]:::gw
+    Discovery[Discovery<br/>document + firewall guidance]:::gw
+    Fabric[Shared Fabric<br/>operator catalog]:::op
+    Activity[Activity<br/>events + admin ring]:::tel
+    Exports[Exports<br/>config bundle downloads]:::op
+
+    Overview -.-> Gateway
+    Overview -.-> Pools
+    Overview -.-> Clients
+    Overview -.-> Governance
 ```
 
----
-
-## Section-by-section breakdown
-
-### Overview — Command Deck
-
-The landing section. Eyebrow: **COMMAND DECK**.
-
-Shows at a glance: gateway state + health chip, total pool count, ready instance count, active lease count, connected client count, governance posture. The **Claude Code Control** card shows whether the `mcos-control` plugin is registered for the active console user and provides a one-click toggle.
-
-**Key routes:** `GET /api/health`, `GET /api/dashboard`, `GET /api/claude-plugin/status`.
+The full route map lives in [`docs/implementation/DASHBOARD-ROUTE-MAP.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/DASHBOARD-ROUTE-MAP.md). Every panel is fed by real HTTP routes — no mocks.
 
 ---
 
-### Gateway — MCP Gateway
+## 2. Per-destination summary
 
-Eyebrow: **MCP GATEWAY**.
+### Overview (Command Deck)
+Live posture across the gateway-first stack. Five primary cards: MCP Gateway, Worker Pools, Connected Clients, Governance Posture, Host Telemetry. Plus the recent telemetry events list. Quick-action buttons jump to the deeper panels.
 
-Shows the `NativeHttpSysGatewayAdapter` binding: listen address, MCP path, state (`starting` / `running` / `stopped`), health (`healthy` / `degraded` / `unknown`). The tool surface count (`tools/list` result) is displayed when the gateway is healthy. Start and stop controls issue `POST /api/gateway/start` and `POST /api/gateway/stop`.
+### Gateway
+Adapter type (`native`), lifecycle state (`running` / `configured` / `failed`), health (`healthy` / `degraded` / `unhealthy` / `unknown`), the live advertised MCP URL, and the registered tools list. Reads from `/api/gateway/{status,health,tools}`.
 
-**Key routes:** `GET /api/health`, `GET /api/gateway/tools`.
+### Pools
+One card per managed pool. Each card shows kind (`mcp-server` / `sub-agent`), scale policy (`min` / `max` / `maxLeasesPerInstance`), live utilization meter (lease count / max headroom × 100%), instance lifecycle table with worker telemetry, expandable lease list. Inline actions: scale-to-min, drain. Reads from `/api/pools` + `/api/pools/{id}/leases` + `/api/pools/{id}/saturation`.
 
----
+### Clients (presence roster)
+Heartbeat-driven list of every client that has POSTed `/api/telemetry/heartbeat`. Columns: client ID, type, IP, CPU%, memory%, GPU%, GPU MB, sent/recv, last seen. Self-reported metrics not supplied by the client render as the literal string `unavailable` (ADR-002 §9 / FORBIDDEN-CONTRACT §8.1).
 
-### Pools — Managed Endpoint Pools
+### LAN Identity (operator surface)
+ADR-001 LAN client management. Per-client identity, privileges, autonomous-mode toggle, config-bundle download. This is the **operator-only** path — distinct from the AI-client gateway surface. See [LAN Clients](LAN-Clients) and [Privileges](Privileges).
 
-Eyebrow: **WORKERS**.
-
-Card grid of all 32 managed pools (25 MCP server + 7 sub-agent). Each card shows:
-
-| Field | Meaning |
-|---|---|
-| State chip | `Provisioning` / `Starting` / `Ready` / `Draining` / `Quarantined` / `Stopping` |
-| Kind badge | `mcp-server` or `sub-agent` |
-| Instances | Ready count / max |
-| Active leases | Current in-flight lease count |
-| Utilization | Percent — renders `unavailable` for `-1.0` |
-
-Pool actions: **Add** (walks `ManagedEndpointPool` fields), **Scale**, **Drain**, **Remove**. Drain and Remove require confirmation. All pool mutations go through the privilege check + CLU gate before executing.
-
-**Key routes:** `GET /api/pools`, `POST /api/pools`, `POST /api/pools/<id>/scale`, `POST /api/pools/<id>/drain`, `DELETE /api/pools/<id>`.
-
----
-
-### Clients — Connected Clients (Telemetry)
-
-Eyebrow: **PRESENCE**.
-
-Heartbeat-driven roster from `/api/telemetry/clients`. Shows every client that has posted a heartbeat in the last 90 seconds. Per-client metrics (CPU%, RAM MB) are self-reported and may be `-1.0` (unavailable). The dashboard renders `-1.0` as the literal string `unavailable` — never as `0%` or `idle`. This is enforced by the `formatMetric()` helper in `app.js` (ADR-002 §9 honest telemetry contract).
-
-**Key routes:** `GET /api/telemetry/clients`, `GET /api/telemetry/events`.
-
----
-
-### LAN Identity — Operator Client Management
-
-Eyebrow: **OPERATOR**.
-
-ADR-001 operator surface for the LAN client roster. Shows every registered `LanClient` record. Per-client detail: privilege flag toggles, autonomous mode toggle, enable/disable, config bundle download, delete. All mutations require the operator surface (no `X-MCOS-Client-Id` header) or a client holding `canManageClients`.
-
-**Key routes:** `GET /api/clients`, `POST /api/clients`, `POST /api/clients/<id>/privileges`, `GET /api/clients/<id>/config`.
-
----
-
-### Governance — CLU
-
-Eyebrow: **CLU**.
-
-Three sub-panels:
-
-1. **CLU posture** — `active` / `blocked` indicator from `/api/governance/profile`.
-2. **Bundle downloads** — fetch and display the Windows / macOS / iOS governance bundles with checksum verification.
-3. **Approval queue** — pending `requires_operator_approval` decisions. Operator approves or rejects from this panel.
-
-**Key routes:** `GET /api/governance/profile`, `GET /api/governance/bundles/<platform>`, `GET /api/governance/decisions`, `POST /api/governance/decisions`.
-
----
+### Governance
+CLU posture, the operator approval queue, and per-platform governance bundle downloads. Tabs for `windows` / `macos` / `ios`. Each tab shows bundle metadata (Forsetti version, agentic coding version, CLU schema, generated timestamp, sha256 checksum) and a direct `<a download>` link to the bundle JSON.
 
 ### Onboarding
-
-Eyebrow: **SETUP**.
-
-Generates and displays the onboarding profile for a selected client type (`claude-code`, `codex`, `grok`, `chatgpt`, `generic`). Shows the gateway MCP URL, governance bundle URL, discovery URL, transport type, and trust model. Manual copy of each field stays first-class — the operator can hand-paste endpoints to a client machine without automation.
-
-**Key routes:** `GET /api/onboarding/<type>`.
-
----
+The five client-type profiles. Tab strip for `claude-code` / `codex` / `grok` / `chatgpt` / `generic-mcp`. Each tab renders manual instructions, copyable config snippets (with Copy button), verification steps, caveats. Manual setup is always first-class.
 
 ### Discovery
+The advertised discovery document — instance ID, gateway URL, governance/onboarding URLs, auth, trust, protocol versions. Plus the **LAN advertising and Windows Firewall** card (PHASE-09 follow-on): four PowerShell `New-NetFirewallRule` snippets templated with the live ports, each with a Copy button. Operators run them from elevated PowerShell to enable LAN discovery if the MSI's firewall checkbox was unticked.
 
-Eyebrow: **LAN DISCOVERY**.
+### Shared Fabric (operator catalog)
+The legacy ADR-001 catalog of registered MCP server and sub-agent backends (operator surface). Pools (PHASE-06) live above this; this view remains the operator's catalog inventory.
 
-Displays the live discovery document from `/.well-known/mcos.json`: gateway URL, onboarding URL, governance URL, DNS-SD service types, TXT record fields (`auth=none`, `trust=lan`, `clu=true`, `forsetti=true`). Useful for verifying what the LAN sees before debugging client connection issues.
+### Activity
+Two side-by-side rings:
+- **Telemetry events** (PHASE-08): system / gateway / worker / client / discovery / governance × info / warning / error / critical
+- **Admin activity** (legacy ADR-001): operator surface activity (clients, governance, exports)
 
-**Key routes:** `GET /api/discovery`, `GET /.well-known/mcos.json`.
+Severity drives row tone. The 1024-event cap on the telemetry ring is enforced at the runtime; the dashboard simply requests `?max=200` per refresh.
 
----
-
-### Shared Fabric — Catalog
-
-Eyebrow: **CATALOG**.
-
-Operator inventory of registered backend endpoints — both MCP servers and sub-agents. This is the per-endpoint detail view (host, port, ID, kind, enabled state). It complements the Pools section, which shows pool-level lifecycle and scaling state. The fabric catalog predates the pools surface and is retained for backward compatibility and manual inspection.
-
-**Key routes:** `GET /api/runtime/mcp-servers`, `GET /api/runtime/subagents`.
+### Exports
+Server-authored bundles for download (operator surface from ADR-001). Manual download path preserved.
 
 ---
 
-### Activity — Event Stream
+## 3. The honest-telemetry rule (`formatMetric`)
 
-Eyebrow: **STREAM**.
+ADR-002 §9 forbids fabricated metrics. The dashboard enforces this at the render layer: every numeric value from `ClientHeartbeat` or `WorkerTelemetry` routes through `formatMetric()` in `resources/web/app.js`, which:
 
-Live activity event ring (in-memory 512 events) plus SSE push. Events are categorized: `system` / `gateway` / `worker` / `client` / `discovery` / `governance`. Severity color coding follows the Tron palette: info = cyan, warn = magenta, error = magenta bright, critical = magenta with alert chip.
-
-The SSE channel (`GET /api/events`) supports `Last-Event-ID` resume (v0.10.16+) so the browser dashboard reconnects after a network interruption without losing event history.
-
-**Key routes:** `GET /api/activity`, `GET /api/events` (SSE).
-
----
-
-### Exports — Artifacts
-
-Eyebrow: **ARTIFACTS**.
-
-Server-authored config bundles (the `LanClientConfigBundle` document), gateway profiles, and any operator-exported snapshots. Manual file download stays first-class — no push delivery is required. The export list comes from `/api/exports`.
-
-**Key routes:** `GET /api/exports`.
-
----
-
-## WinUI Shell vs browser dashboard
-
-| Capability | WinUI Shell | Browser dashboard |
-|---|---|---|
-| RDP-friendly | Yes — native window, no browser needed | Requires a browser on the RDP session |
-| LAN-peer access | No — runs on host only | Yes — any LAN browser at `http://HOST:7300/` |
-| Priority for new features | Yes — operator directive | Secondary |
-| PHASE-13 GPU surfaces | Planned (deferred) — Win2D sparklines, Tron grid HLSL | Canvas sparklines already ship |
-| DiagnosticsSectionControl | Planned (PHASE-14 Slice C, deferred) | Planned (PHASE-14 Slice D, deferred) |
-| Export via native FileSavePicker | Planned (PHASE-14 Slice C, deferred) | Blob-download (PHASE-14 Slice D, deferred) |
-
----
-
-## Remote browser flow
-
-A "Browser Dashboard (Remote)" Start Menu shortcut opens the browser dashboard URL pointing at the local machine's LAN IP so an operator on a different machine can copy the URL. For direct remote access from a LAN peer, navigate to `http://MCOS_HOST_IP:7300/` in any browser. See [Remote Client](Remote-Client) for firewall prerequisites.
-
----
-
-## Surface ownership diagram
+`formatMetric()` returns `unavailable` for missing, non-numeric, or negative
+sentinel values. Valid numeric values are formatted with the caller's digit and
+suffix options.
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef ok fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef warn fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
+    classDef bad fill:#1a0a0a,stroke:#ff7a90,color:#ffd2d8;
 
-    HOST[MCOS Host - Windows]:::accent
+    Hb[ClientHeartbeat.cpuPercent]:::warn
+    Hb -->|"undefined"| FU[unavailable]:::ok
+    Hb -->|"=== -1.0"| FU
+    Hb -->|"=== 0.0"| F0[0% 'idle']:::ok
+    Hb -->|"=== 73.4"| FN[73%]:::ok
 
-    subgraph OnHost[On-host access]
-        SHELL[MasterControlShell.exe<br/>WinUI 3 - priority surface]:::pool
-        BROWSER_L[localhost:7300<br/>Browser dashboard]:::pool
-    end
-
-    subgraph Remote[LAN-peer access]
-        RDP[RDP session<br/>then WinUI Shell or localhost browser]:::gov
-        BROWSER_R[http://HOST_IP:7300/<br/>LAN browser direct]:::ext
-    end
-
-    HOST --> OnHost
-    HOST -->|firewall port 7300 open| Remote
-
-    SHELL -->|REST + SSE port 7300| HOST
-    BROWSER_L -->|REST + SSE port 7300| HOST
-    RDP -->|RDP port 3389 then local| HOST
-    BROWSER_R -->|REST + SSE port 7300| HOST
+    Direct[t.cpuPercent.toFixed 0 + '%']:::bad
+    Direct -.->|"forbidden at heartbeat sites"| X[FORBIDDEN-CONTRACT 8.1]:::bad
 ```
+
+`HostTelemetrySnapshot` (PDH-direct) is the documented exception — `0%` there really means "idle" because PDH measures the host directly.
 
 ---
 
-## Related pages
+## 4. Quick-action toolbar
 
-[Tron UI Theme](Tron-UI-Theme) · [Remote Client](Remote-Client) · [Architecture](Architecture) · [Worker Pools](Worker-Pools) · [Sub-Agents](Sub-Agents) · [Governance](Governance) · [Telemetry & Activity](Telemetry-and-Activity) · [Claude Code Plugin](Claude-Code-Plugin)
+The dashboard header has six route buttons:
+
+- **Onboard a Client** (accent — the gateway-first entry point)
+- **Gateway Status**
+- **Worker Pools**
+- **Discovery**
+- **Governance**
+- **LAN Identity** (ADR-001 operator surface)
+
+Each button jumps directly to the matching destination.
+
+---
+
+## 5. The summary band
+
+Above the destination content, the always-visible summary band shows:
+
+| Cell | Source |
+|---|---|
+| Host name | `/api/dashboard` host telemetry |
+| CPU% | host telemetry (PDH) |
+| Memory% | host telemetry (PDH) |
+| Gateway | `/api/gateway/status` + `/health` |
+| Pools | `/api/pools` count + ready instance count |
+| Active leases | sum of all per-pool lease lists |
+| Live clients | `/api/telemetry/clients` count |
+| Pending CLU | `/api/clu/approvals` filter status=pending |
+
+Refresh cadence is **5 seconds** (polling). PHASE-09 deferred work flags an SSE/WebSocket push as a future optimization.
+
+---
+
+## 6. Compliance hard rules
+
+The Forsetti compliance script enforces structural invariants on the dashboard:
+
+| Rule | Where |
+|---|---|
+| `id="surfaceToolbar"` must exist in `index.html` | Forsetti hard rule |
+| `id="surfaceNavigation"` must exist | Forsetti hard rule |
+| `id="surfaceContentHost"` must exist | Forsetti hard rule |
+| `id="surfaceOverlayDialog"` must exist | Forsetti hard rule |
+| `id="telemetryGrid"` must NOT exist | Legacy hardcoded surface forbidden |
+| `id="endpointTable"` must NOT exist | Legacy hardcoded surface forbidden |
+| `dashboard-clu` / `clu-nav` / `clu-surface` must NOT appear in `app.js` | Pre-realignment Forsetti bootstrap forbidden |
+| `renderSignInCards` / `/api/providers` must NOT appear in `app.js` | Provider-era residue forbidden |
+
+FORBIDDEN-CONTRACT §8.1 / §8.2 / §8.3 / §8.4 mirror these as greppable contracts.
+
+---
+
+## 7. The WinUI shell mirror
+
+The WinUI shell (`MasterControlShell.exe`) is a parallel surface to the browser dashboard. As of PHASE-09 follow-on, the **Settings** panel mirrors the dashboard's firewall guidance card — same four `New-NetFirewallRule` snippets, same Copy buttons (using `winrt::Windows::ApplicationModel::DataTransfer::Clipboard`), same live port templating.
+
+The shell stays in deferred-cleanup state from ADR-001 — most panels were not rewritten in PHASE-09; the browser dashboard is the realignment-canonical surface. The Settings panel is the one place where shell + browser intentionally show the same content.
+
+---
+
+## 8. The dashboard route map
+
+Every destination → its feeding routes:
+
+| Destination | Renderer | Routes |
+|---|---|---|
+| Overview | `renderOverview` | `/api/health`, `/api/dashboard`, `/api/gateway/{status,health}`, `/api/pools`, `/api/pools/{id}/{leases,saturation}`, `/api/telemetry/{clients,events?max=200}`, `/api/clu/approvals` |
+| Gateway | `renderGatewayPanel` | `/api/gateway/{status,health,tools}` |
+| Pools | `renderPoolsPanel` | `/api/pools` + per-pool `/api/pools/{id}/{leases,saturation}` + actions `POST /api/pools/{id}/{scale,drain}` |
+| Clients | `renderTelemetryClients` | `/api/telemetry/clients` |
+| LAN Identity | `renderClients` | `/api/clients/*` family |
+| Governance | `renderGovernance` | `/api/dashboard` + `/api/clu/approvals` + `/api/governance/bundles/{platform}` |
+| Onboarding | `renderOnboardingPanel` | `/api/onboarding/{clientType}` |
+| Discovery | `renderDiscoveryPanel` | `/api/discovery` |
+| Shared Fabric | `renderRuntime` | `/api/dashboard` legacy `endpoints[]` |
+| Activity | `renderActivity` | `/api/telemetry/events?max=200` + `/api/activity` |
+| Exports | `renderExports` | `/api/exports` |
+
+The same map lives in [`docs/implementation/DASHBOARD-ROUTE-MAP.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/DASHBOARD-ROUTE-MAP.md) for use by future maintainers.
+
+---
+
+## 9. Cross-references
+
+- **Why these destinations** → [Architecture](Architecture)
+- **What each route returns** → [API Reference](API-Reference)
+- **Honest telemetry** → [Telemetry and Activity](Telemetry-and-Activity)
+- **Manual firewall snippets** → [Windows Firewall and LAN Mode](Windows-Firewall-LAN-Mode)
+- **Tron palette and motion** → [Tron UI Theme](Tron-UI-Theme)

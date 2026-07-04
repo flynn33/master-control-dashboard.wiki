@@ -1,233 +1,217 @@
 # Claude Code Plugin
 
-> **Type:** Reference + Runbook · **Audience:** Operators running Claude Code sessions against a live MCOS instance · **Version:** v0.11.0-alpha.1
+A Claude Code plugin that gives Claude direct, real-time control of a running MCOS instance. Live state, configuration changes, pool management, governance approvals, Forsetti module imports — all driven from a Claude Code session through 43 MCP tools.
 
-![plugin](https://img.shields.io/badge/plugin-mcos--control%20v1.0.0-00f6ff?style=flat-square)
-![commands](https://img.shields.io/badge/commands-12-5a00e8?style=flat-square)
-![skills](https://img.shields.io/badge/skills-mcos--operations-1cf2c1?style=flat-square)
-![bridge](https://img.shields.io/badge/mcos--bridge-stub%20only%20%28Slice%20B%20deferred%29-ff00d9?style=flat-square)
-
-The `mcos-control` plugin gives a Claude Code session direct, real-time control of a running MCOS instance. It bundles 12 slash commands, 1 skill, 5 specialist agents, and an `mcos-bridge` MCP server stub that translates Claude Code tool calls to MCOS admin API HTTP requests.
-
-The plugin ships installed in the MSI at `share\claude-plugins\mcos-control\`. Registration is a one-step post-install action.
+The plugin lives in the repo at `.claude-plugin/mcos-control/`. Source of truth is [the plugin's README](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/.claude-plugin/mcos-control/README.md).
 
 ---
 
-## Component diagram
+## How to install
 
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart TB
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+### Option A — one click in the GUI (v0.6.2+)
 
-    subgraph Plugin[mcos-control plugin  share/claude-plugins/mcos-control/]
-        PJ[plugin.json manifest]:::accent
+Either GUI surface works:
+- **Browser dashboard** at `http://localhost:7300/` → **Overview** deck → **Claude Code Control** card.
+- **WinUI desktop shell** (Start Menu / Desktop shortcut) → **Settings** section → **Claude Code Control** card at the top.
 
-        subgraph CMD[12 slash commands]
-            C1[/mcos:status]:::pool
-            C2[/mcos:diagnose]:::pool
-            C3[/mcos:pool-add]:::pool
-            C4[/mcos:pool-drain]:::pool
-            C5[/mcos:pool-scale]:::pool
-            C6[/mcos:pool-remove]:::pool
-            C7[/mcos:onboard]:::pool
-            C8[/mcos:firewall-rules]:::pool
-            C9[/mcos:backup]:::pool
-            C10[/mcos:governance-approve]:::pool
-            C11[/mcos:forsetti-import]:::pool
-            C12[/mcos:activity]:::pool
-        end
+Both call the same routes. Click **Connect Claude Code** and you're done — the runtime drops a directory junction at `%USERPROFILE%\.claude\plugins\mcos-control` pointing at the install directory's bundled plugin source. Restart Claude Code and `/mcos:status` works.
 
-        subgraph AGENTS[5 specialist agents]
-            A1[mcos-operator]:::gov
-            A2[mcos-installer]:::gov
-            A3[mcos-troubleshooter]:::gov
-            A4[mcos-pool-architect]:::gov
-            A5[mcos-governance-reviewer]:::gov
-        end
+The toggle works in both runtime hosting modes:
+- **Service** (default Windows service install): the runtime is SYSTEM, so `GetEnvironmentVariableW("USERPROFILE")` resolves to the SYSTEM profile. The runtime falls through to `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken` + `CreateEnvironmentBlock` to recover the interactive user's profile and writes the junction there.
+- **Console** (`MasterControlServiceHost.exe --console` or shell-launched): the runtime is already running as the user, so `USERPROFILE` is correct on the first try and the privileged `WTSQueryUserToken` path is never invoked. Before v0.6.2 console-mode runs failed with errno 1008 (ERROR_NO_TOKEN) because the resolver always took the SYSTEM-only path.
 
-        SK[skill: mcos-operations]:::store
+The card surfaces the active user's name, the source path, the target path, and any error if registration fails (e.g., no interactive console session, plugin source missing because of a tampered install). To **disconnect**, click the toggle again — the runtime calls `RemoveDirectoryW` on the junction. The install source is never touched.
 
-        subgraph BRIDGE[mcos-bridge MCP server]
-            BPY[server.py - stdlib Python stub]:::ext
-            NOTE[PHASE-14 Slice B deferred<br/>6 diagnostics tools not yet wired]:::gov
-        end
-    end
+Backed by:
+- `GET /api/claude-plugin/status` — `{registered, activeUserResolved, userName, profileDir, source, target, lastError}`
+- `POST /api/claude-plugin/toggle` — flips state, returns the new status
 
-    subgraph MCOS[MCOS Admin HTTP - port 7300]
-        API[REST API routes]:::accent
-    end
+### Option B — bundled helper script
 
-    Plugin -->|HTTP via mcos-bridge| MCOS
-    BPY -.->|MCOS_BASE_URL env var| API
-```
-
----
-
-## Plugin manifest
-
-Source: `.claude-plugin/mcos-control/plugin.json` (also installed to `share\claude-plugins\mcos-control\plugin.json`).
-
-```json
-{
-  "name": "mcos-control",
-  "version": "1.0.0",
-  "mcpServers": {
-    "mcos-bridge": {
-      "command": "py",
-      "args": ["-3", "${pluginDir}/mcp-servers/mcos-bridge/server.py"],
-      "env": {}
-    }
-  },
-  "agents": [
-    "agents/mcos-operator.md",
-    "agents/mcos-installer.md",
-    "agents/mcos-troubleshooter.md",
-    "agents/mcos-pool-architect.md",
-    "agents/mcos-governance-reviewer.md"
-  ],
-  "commands": [
-    "commands/status.md",     "commands/diagnose.md",
-    "commands/pool-add.md",   "commands/pool-drain.md",
-    "commands/pool-scale.md", "commands/pool-remove.md",
-    "commands/onboard.md",    "commands/firewall-rules.md",
-    "commands/backup.md",     "commands/governance-approve.md",
-    "commands/forsetti-import.md", "commands/activity.md"
-  ],
-  "skills": ["skills/mcos-operations/SKILL.md"]
-}
-```
-
-The `mcos-bridge` server reads two environment variables:
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `MCOS_BASE_URL` | `http://localhost:7300` | Base URL for the MCOS admin API |
-| `MCOS_TIMEOUT` | `10.0` | HTTP timeout in seconds |
-
-The bridge uses only Python stdlib (no pip dependencies) so it runs on any host with Python 3.9+.
-
----
-
-## Registration
-
-### Option A — GUI toggle (recommended)
-
-Both surfaces expose a **Claude Code Control** card that calls `POST /api/claude-plugin/toggle`:
-
-- **Browser dashboard:** Overview deck → Claude Code Control card → Connect Claude Code.
-- **WinUI Shell:** Settings section → Claude Code Control card → Connect.
-
-The runtime drops a directory junction at `%USERPROFILE%\.claude\plugins\mcos-control` pointing at `share\claude-plugins\mcos-control\`. When the service runs as SYSTEM, it recovers the interactive user's `USERPROFILE` via `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken` + `CreateEnvironmentBlock` before writing the junction.
-
-### Option B — `Register-McosControlPlugin.ps1`
+The MSI ships `Register-McosControlPlugin.ps1` at the install root for scripted / manual flows. Run it from PowerShell (not necessarily elevated; junctions don't need admin):
 
 ```powershell
-# Run from the MCOS install directory as the target user
-.\Register-McosControlPlugin.ps1
+# Default: copy the plugin into ~/.claude/plugins/mcos-control
+powershell -NoProfile -ExecutionPolicy Bypass -File `
+  "C:\Program Files\Master Control Orchestration Server\Register-McosControlPlugin.ps1"
+
+# Recommended for ongoing maintenance: junction (auto-tracks MSI upgrades)
+powershell -NoProfile -ExecutionPolicy Bypass -File `
+  "C:\Program Files\Master Control Orchestration Server\Register-McosControlPlugin.ps1" -Symlink
 ```
 
-Installed at the root of `C:\Program Files\Master Control Orchestration Server\`. Creates the same junction as the GUI toggle. Idempotent — safe to re-run.
+The script copies (or junctions) the plugin into `%USERPROFILE%\.claude\plugins\mcos-control`, smoke-checks for Python on PATH, and prints next steps. Restart Claude Code and `/mcos:status` should work.
 
-### Verify registration
+To remove later:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File `
+  "C:\Program Files\Master Control Orchestration Server\Register-McosControlPlugin.ps1" -Unregister
+```
+
+The dashboard toggle (Option A) is identical to running this helper with `-Symlink` — both create a junction. Option B is for headless / CI flows where opening a browser isn't available.
+
+### Option C — install from the in-repo plugin directory (developers)
 
 ```powershell
-# Check junction exists
-ls "$env:USERPROFILE\.claude\plugins\mcos-control"
-
-# Check runtime sees the registration
-Invoke-RestMethod http://localhost:7300/api/claude-plugin/status
-# registered: true, activeUserResolved: true
+Copy-Item -Recurse `
+  '<repo-root>\.claude-plugin\mcos-control' `
+  "$env:USERPROFILE\.claude\plugins\mcos-control"
 ```
 
-After registration, restart Claude Code. The `mcos:` command prefix and the `mcos-bridge` tools become available.
+### Option D — point the project's `.mcp.json` at the bridge
+
+The repo's `.mcp.json` already includes `mcos-bridge` so any Claude Code session opened **in this repo** gets it automatically. The bridge connects to `MCOS_BASE_URL` (default `http://localhost:7300`).
+
+Override the URL by setting the environment variable before starting Claude Code:
+
+```powershell
+$env:MCOS_BASE_URL = "http://eng-lab-1.local:7300"
+```
+
+### Why the MSI doesn't register the plugin during install
+
+A perMachine MSI doesn't have a clean per-user-from-perMachine path in Windows Installer — the elevated install context doesn't reliably know which interactive user the plugin should land for. The dashboard toggle solves this: the runtime is already running, has a stable HTTP interface, and can resolve the active console user at click-time. The bundled helper script is the headless fallback.
 
 ---
 
-## Command reference
+## What you can do with it
 
-| Command | Argument hint | What it does |
-|---|---|---|
-| `/mcos:status` | — | Parallel health snapshot: service, gateway, pools, clients, governance posture |
-| `/mcos:diagnose` | — | Full diagnostics sweep — hands off to `mcos-troubleshooter` |
-| `/mcos:pool-add` | `[poolId] [kind]` | Guided pool registration via `mcos-pool-architect`; confirms diff before applying |
-| `/mcos:pool-drain` | `[poolId]` | Drain a pool — confirms before sending; waits for lease count to reach zero |
-| `/mcos:pool-scale` | `[poolId] [count]` | Scale a pool to N instances — confirms before applying |
-| `/mcos:pool-remove` | `[poolId]` | Remove a pool — drain first, confirm before delete |
-| `/mcos:onboard` | `[clientType]` | Generate and display an onboarding profile for the given client type |
-| `/mcos:firewall-rules` | — | Inspect and optionally repair Windows Firewall rules for MCOS ports |
-| `/mcos:backup` | `[path]` | Export config + log pointers to the given path |
-| `/mcos:governance-approve` | — | Show pending governance decisions; approve or reject interactively |
-| `/mcos:forsetti-import` | — | Import a Forsetti module or update module state |
-| `/mcos:activity` | — | Show the recent activity event ring from `/api/activity` |
-
-### Status output shape
+### Quick status
 
 ```
-MCOS STATUS · <instanceId>
-─────────────────────────────────────────────────
-Service           : ok
-Gateway           : running · healthy · native
-Advertised URL    : http://192.168.1.10:8080/mcp
-Pools             : 32 pools · 48 ready · 3 active leases
-Connected clients : 2
-Governance        : active · 0 pending
-─────────────────────────────────────────────────
+/mcos:status
 ```
+
+Surfaces a one-screen MCOS health view — service, gateway, pools, presence, governance posture.
+
+### Diagnose a problem
+
+```
+/mcos:diagnose
+```
+
+Hands off to the `mcos-troubleshooter` sub-agent. It walks the appropriate diagnostic chain (service / LAN discovery / gateway listener / failed pool / empty telemetry / blocked governance) via tool calls.
+
+### Add a worker pool
+
+```
+/mcos:pool-add my-shell-tools mcp-server
+```
+
+Hands off to the `mcos-pool-architect` sub-agent. The agent asks about the workload, picks a sensible scale policy from the heuristics table, surfaces the diff, and applies via `mcos_pool_upsert` after operator confirmation.
+
+### Drain a pool
+
+```
+/mcos:pool-drain my-shell-tools
+```
+
+Reads current state, surfaces consequence, asks for confirmation, then applies. Sticky leases keep their bound instance per ADR-002 §8 (no hot-migration).
+
+### Onboard an AI client
+
+```
+/mcos:onboard claude-code
+```
+
+Pulls the onboarding profile, presents manual instructions + copyable snippets verbatim. Operator pastes into their AI client's config.
+
+### Apply firewall rules
+
+```
+/mcos:firewall-rules
+```
+
+Reads live ports from the current configuration, surfaces four `New-NetFirewallRule` snippets templated with those ports for the operator to run from elevated PowerShell. MCOS does not run elevated; firewall is operator-driven.
+
+### Review and approve governance
+
+```
+/mcos:governance-approve
+```
+
+Hands off to the `mcos-governance-reviewer` sub-agent. Lists pending CLU actions in plain language with quoted payloads. Never auto-approves — the operator approves; this just surfaces the queue and applies decisions on instruction.
+
+### Import a Forsetti module
+
+```
+/mcos:forsetti-import path\to\module-manifest.json
+```
+
+Validates the manifest's `entryPoint` matches a name registered in `src/MasterControlModules/MasterControlModules.cpp`, surfaces the diff, confirms the manifest is deployed in the runtime's module discovery directory, and activates via `mcos_forsetti_module_enable` (there is no runtime import API — registration is manifest-on-disk plus a compiled entry point).
+
+### Watch activity
+
+```
+/mcos:activity error
+/mcos:activity warning gateway
+```
+
+Filters telemetry events by severity and/or category. Surfaces newest-first with a summary line.
+
+### Back up state
+
+```
+/mcos:backup
+```
+
+Walks the operator through a timestamped backup of `%ProgramData%\MasterControlOrchestrationServer\`.
 
 ---
 
-## The `mcos-operations` skill
+## Sub-agents
 
-The `mcos-operations` skill (`skills/mcos-operations/SKILL.md`) is loaded automatically when the plugin is active. It defines:
+| Agent | When it triggers |
+|---|---|
+| `mcos-operator` | Live operations on a running instance — health, config, pool management, governance, log inspection |
+| `mcos-installer` | First-run setup — instance label, ports, gateway substrate, first pool, firewall, discovery verification |
+| `mcos-troubleshooter` | Failure diagnosis — five named diagnostic chains |
+| `mcos-pool-architect` | Pool sizing — workload heuristics, saturation analysis, scale-policy recommendations |
+| `mcos-governance-reviewer` | Approval queue review — surfaces pending items, never auto-approves |
 
-- Hard rules (no auto-pass of `confirm:true` on destructive ops, honest `-1.0` sentinel rendering, no direct runtime-state bypass).
-- Operator workflow runbooks: daily quick-look, "something is wrong", add a worker pool, apply a config change, onboard an AI client.
-- The confirm-gate contract — `mcos_pool_drain`, `mcos_pool_remove`, `mcos_gateway_stop`, `mcos_governance_reject`, `mcos_client_disable`, and `mcos_forsetti_module_disable` all return `errorCode: CONFIRM_REQUIRED` unless `confirm: true` is explicitly passed by the operator.
+You can invoke them directly by name in Claude Code, or trigger them through the slash commands.
 
 ---
 
-## PHASE-14 Slice B — deferred diagnostics bridge tools
+## Trust posture
 
-PHASE-14 Slice A shipped the `/api/diagnostics/*` HTTP routes in v0.11.0. PHASE-14 Slice B was planned to add six MCP bridge tools to the `mcos-bridge` server:
+The plugin respects the same trust boundaries as MCOS itself.
+
+| Concern | Resolution |
+|---|---|
+| Auth to MCOS | LAN-trusted (ADR-001 §3 / ADR-002 §1). The bridge talks plain HTTP to `MCOS_BASE_URL`. Trust at the network layer. |
+| Destructive operations | Six tools require explicit `confirm: true`: `mcos_pool_drain`, `mcos_pool_remove`, `mcos_gateway_stop`, `mcos_governance_reject`, `mcos_client_disable`, `mcos_forsetti_module_disable`. Without it, they refuse and tell you what they would have done. |
+| Audit trail | Every write is recorded in MCOS's telemetry events ring with `category: System` and a `mcos-control-plugin` source, so operators can grep activity in `events.jsonl`. |
+| No bypass | The bridge talks documented HTTP routes only. It does not poke runtime state, does not modify Forsetti vendored code (sealed by ADR-002 §11), does not bolt on auth. |
+| Failure modes | Network errors and HTTP 4xx/5xx all return structured `{ok: false, error, errorCode, status, hint}` rather than crashing. |
+
+---
+
+## Architecture
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef plugin fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef bridge fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef mcos fill:#0a1018,stroke:#5A00E8,color:#A8DCFF;
 
-    subgraph SliceA[Slice A - SHIPPED v0.11.0]
-        H1[GET /api/diagnostics/events]:::pool
-        H2[GET /api/diagnostics/summary]:::pool
-        H3[GET /api/diagnostics/self-test]:::pool
-        H4[GET /api/diagnostics/export - markdown and json]:::pool
-        H5[POST /api/diagnostics/clear - 501 stub]:::pool
-    end
+    Session[Claude Code session]:::plugin
+    Bridge[mcos-bridge MCP server<br/>Python stdlib stdio]:::bridge
+    Admin[MCOS admin API<br/>http://host:7300/api/...]:::mcos
 
-    subgraph SliceB[Slice B - DEFERRED to v0.11.x]
-        T1[mcos_diagnostics_summary]:::gov
-        T2[mcos_diagnostics_events]:::gov
-        T3[mcos_diagnostics_self_test]:::gov
-        T4[mcos_diagnostics_export_markdown]:::gov
-        T5[mcos_diagnostics_export_json]:::gov
-        T6[mcos_diagnostics_clear]:::gov
-    end
-
-    SliceA -.->|routes exist, tools not yet wired| SliceB
+    Session -- "MCP tools/call (mcos_*)" --> Bridge
+    Bridge -- "GET / POST" --> Admin
+    Admin -.-> Telemetry[Events ring +<br/>presence roster +<br/>gateway snapshot]:::mcos
+    Bridge -.-> Telemetry
 ```
 
-**Current state:** `server.py` is bundled but does not yet implement the six Slice B tool handlers. Calling any `mcos_diagnostics_*` tool from Claude Code returns a not-implemented response. The HTTP routes themselves are fully functional via `curl` or `Invoke-RestMethod`.
-
-**Planned:** Slice B lands in a v0.11.x follow-up. Slices C (WinUI Shell `DiagnosticsSectionControl`), D (browser dashboard Diagnostics tab), and E (`SqliteDiagnosticsStore`) follow in subsequent iterations.
+The bridge is the audit boundary. The plugin's commands and sub-agents talk to the bridge; the bridge talks to MCOS. Replacing the bridge replaces the plugin's transport without changing operator commands.
 
 ---
 
-## Related pages
+## Where to read more
 
-[Dashboard](Dashboard) · [Sub-Agents](Sub-Agents) · [Governance](Governance) · [Worker Pools](Worker-Pools) · [Privileges](Privileges) · [API Reference](API-Reference) · [Troubleshooting](Troubleshooting) · [Architecture](Architecture)
+- [Plugin README](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/.claude-plugin/mcos-control/README.md) — install + tool catalog
+- [Daily Operations](Daily-Operations) — what the plugin's operator workflows correspond to
+- [Architecture](Architecture) — how the runtime services the bridge talks to fit together
+- [API Reference](API-Reference) — every HTTP route the bridge wraps

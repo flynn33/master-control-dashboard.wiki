@@ -1,139 +1,157 @@
 # Architecture Decisions
 
-> **Type:** Reference · **Audience:** Anyone changing MCOS structure, adding a phase, or understanding why a design choice was made. · **Version:** v0.11.0-alpha.1
+![format](https://img.shields.io/badge/format-ADR-00f6ff?style=flat-square)
+![current](https://img.shields.io/badge/current-ADR--003-1cf2c1?style=flat-square)
+![supersession](https://img.shields.io/badge/chain-001%20%E2%86%92%20002%20%E2%86%92%20003-5a00e8?style=flat-square)
 
-Architecture Decision Records (ADRs) capture the *why* behind every architectural commitment. Each ADR is dated, status-tracked, and pins concrete consequences in the code and contracts. New decisions either supersede or build on prior ones — they never quietly contradict.
-
-If a decision is reversed, the original ADR is **not** edited. A new ADR is written that supersedes it and both stay in the record. This preserves the audit trail.
+Architecture Decision Records (ADRs) capture the *why* behind every architectural commitment. Each ADR is dated, status-tracked, and pins concrete consequences in the code. New decisions either supersede or build on prior ones — they never quietly contradict.
 
 ---
 
-## Decision graph
+## Supersession map
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart TB
-    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+    classDef adr fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
+    classDef accepted fill:#031a14,stroke:#1cf2c1,color:#a8efe0,stroke-width:2px;
 
-    A001[ADR-001\nLAN Client Control Plane\nAccepted 2026-04-24]:::pool
-    A002[ADR-002\nGateway-First MCP Realignment\nAccepted 2026-04-30]:::core
-    A003[ADR-003\nNative HTTP.sys Substrate\nAccepted 2026-05-02 - shipped v0.9.0]:::pool
+    A[ADR-001<br/>LAN Client Control Plane<br/>Accepted 2026-04-25]:::accepted
+    B[ADR-002<br/>Gateway-First MCP Realignment<br/>Accepted 2026-04-30]:::accepted
+    C[ADR-003<br/>MCP Gateway Substrate Decision<br/>Accepted 2026-05-02]:::accepted
 
-    PHASE[PHASE-00 through PHASE-14\n12+ delivery phases]:::store
-
-    A001 -->|"builds on - extends\nprovider removal + identity model"| A002
-    A002 -->|"§2 leaves substrate open\nfor evaluation in PHASE-11"| A003
-    A002 --> PHASE
-    A003 -->|"NativeHttpSysGatewayAdapter\nis the only shipping substrate"| PHASE
-
-    LEGACY[Provider-era execution\nembedded AI providers\nAutoConnect pipeline]:::gov
-    A001 -->|removes| LEGACY
+    A -->|"supersedes in part:<br/>§3 X-MCOS-Client-Id<br/>§6 catalog as AI-client tool path"| B
+    B -->|"locks substrate<br/>Keep the external supervised substrate for v0.6.x<br/>Defer native HTTP.sys"| C
 ```
 
-ADR-002 supersedes ADR-001 §3 and §6 (the AI-client connection model), while preserving the operator surface and the identity model verbatim. ADR-003 does not supersede ADR-002 — it resolves the one question (substrate choice) that ADR-002 deferred to PHASE-11.
+ADR-002 supersedes part of ADR-001 (the AI-client connection model) but preserves its operator surface verbatim. ADR-003 does not supersede ADR-002 — it locks one decision (substrate choice) that ADR-002 left open.
 
 ---
 
 ## ADR-001 — LAN Client Control Plane
 
-[Full ADR →](ADR-001-lan-client-control-plane)
+[Read the full ADR →](ADR-001-lan-client-control-plane)
 
 | Field | Value |
 |---|---|
-| Status | Accepted — §3 and §6 superseded in part by ADR-002 |
-| Date | 2026-04-24 |
-| Topic | The LAN client identity, privilege, and governance model |
-
-**Core decision:** MCOS is a LAN client control plane. AI systems connect as external clients over a trusted LAN. The server issues each client a configuration bundle containing connection details, a client identifier, a privilege snapshot, catalog URLs, governance pointers, and operating rules. CLU enforces Forsetti-framework governance on every privileged mutation.
+| **Status** | Accepted (in part — §3 and §6 superseded by ADR-002) |
+| **Date** | 2026-04-25 |
+| **Topic** | The LAN client identity and privilege model |
 
 **What it locks:**
+- MCOS does not embed direct AI-provider execution.
+- LAN AI clients are governed users on a trusted LAN.
+- Operator registers each client as a `LanClient` with a slug-form `clientId`.
+- Nine-flag privilege model gates mutation.
+- CLU governance routes high-impact actions to operator approval.
+- Browser dashboard is the operator surface; WinUI shell is deferred during the rebuild.
 
-- Provider stack removed in full — no `Provider*`, `AutoConnect*`, `/api/providers/*`, outbound CLI transports.
-- MCOS never calls out to AI models.
-- No application-layer authentication on the LAN. Client identity for privilege resolution uses `X-MCOS-Client-Id` header on the operator surface.
-- Nine-flag privilege model gates mutation (`canCreateMcpServers`, `canModifyMcpServers`, `canRemoveMcpServers`, `canCreateSubAgents`, `canModifySubAgents`, `canRemoveSubAgents`, `canManageClients`, `canManageModules`, `canChangeGovernancePolicy`).
-- Autonomous mode bypasses privilege check for MCP-server-create and sub-agent-create only.
-- CLU governance profile rewritten in Forsetti terms; `GovernanceActionKind` enum covers every privileged mutation.
+**What ADR-002 superseded:** the model where every client identifies via `X-MCOS-Client-Id` and reads the catalog from `/api/client/mcp-servers`. ADR-002's gateway-first model is the new AI-client path. The operator surface keeps the original model verbatim.
 
-**What ADR-002 superseded from ADR-001:** the model where every AI client identifies via `X-MCOS-Client-Id` and reads tools from `/api/client/mcp-servers`. ADR-002's gateway-first model replaces this for the AI-client surface. The operator surface keeps the original model verbatim.
+**Still in force:**
+- The provider-removal program (no `Provider*`, `AutoConnect*`, `/api/providers/*`).
+- Per-client privilege gates on the operator surface.
+- CLU governance with operator approval queue.
+- Browser-as-primary-operator-surface decision.
 
 ---
 
 ## ADR-002 — Gateway-First MCP Realignment
 
-[Full ADR →](ADR-002-gateway-first-mcp-realignment)
+[Read the full ADR →](ADR-002-gateway-first-mcp-realignment)
 
 | Field | Value |
 |---|---|
-| Status | Accepted |
-| Date | 2026-04-30 |
-| Topic | MCOS becomes a Windows-native LAN MCP gateway host |
+| **Status** | Accepted |
+| **Date** | 2026-04-30 |
+| **Topic** | MCOS becomes a Windows-native LAN MCP gateway host |
 
-**Core decision:** MCOS advertises one MCP endpoint to AI clients and operates the supervised worker fabric behind it. AI clients consume aggregated tools through a single gateway URL; MCOS owns discovery, governance, telemetry, worker supervision, autoscaling, dashboarding, and packaging.
-
-**Twelve consequences locked (§§1–12):**
+**What it locks (12 named consequences):**
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart LR
-    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+flowchart TB
+    classDef adr fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef sub fill:#0a1018,stroke:#5A00E8,color:#A8DCFF;
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-    ROOT[ADR-002]:::core
+    Root[ADR-002 §§1-12]:::adr
 
-    S1[1 No provider execution]:::gov
-    S2[2 IMcpGateway abstraction]:::core
-    S3[3 LAN trust at network layer\nauth=none trust=lan]:::store
-    S4[4 DNS-SD plus UDP beacon]:::pool
-    S5[5 Onboarding profiles per client type]:::pool
-    S6[6 CLU governance bundles per platform]:::gov
-    S7[7 Managed worker pools]:::core
-    S8[8 Sticky-session leases\nand same-type scale-out]:::core
-    S9[9 Honest telemetry\n-1.0 = unavailable]:::store
-    S10[10 Windows CI release gate]:::pool
-    S11[11 Forsetti vendoring sealed]:::gov
-    S12[12 Phased delivery PHASE-00 to PHASE-14]:::pool
-
-    ROOT --> S1 & S2 & S3 & S4
-    ROOT --> S5 & S6 & S7 & S8
-    ROOT --> S9 & S10 & S11 & S12
+    Root --> S1[§1 No provider-era execution]:::sub
+    Root --> S2[§2 IMcpGateway abstraction]:::sub
+    Root --> S3[§3 LAN trust at network layer]:::sub
+    Root --> S4[§4 LAN discovery via DNS-SD + beacon]:::sub
+    Root --> S5[§5 Onboarding profiles per client type]:::sub
+    Root --> S6[§6 CLU governance bundles per platform]:::sub
+    Root --> S7[§7 Managed worker pools]:::sub
+    Root --> S8[§8 Sticky-session leases<br/>+ same-type scale-out]:::sub
+    Root --> S9[§9 Honest telemetry<br/>-1.0 = unavailable]:::sub
+    Root --> S10[§10 Windows release gate<br/>no workflow_dispatch bypass]:::sub
+    Root --> S11[§11 Forsetti vendoring sealed]:::sub
+    Root --> S12[§12 Phased delivery]:::sub
 ```
 
-**Delivery phases:** PHASE-00 through PHASE-14 carry out this realignment. PHASE-12 shipped the `NativeHttpSysGatewayAdapter`. PHASE-14 Slice A ships the diagnostics route surface (v0.11.0-alpha.1).
+**Twelve phases delivered (PHASE-00..PHASE-11):**
+- PHASE-00: Repo baseline + ADR-002 itself
+- PHASE-01: Provider-era residual cleanup (WinUI shell)
+- PHASE-02: `IMcpGateway` + `NativeHttpSysGatewayAdapter` + supervised-mock fallback
+- PHASE-03: DNS-SD + UDP beacon + discovery document
+- PHASE-04: Onboarding profiles
+- PHASE-05: CLU governance bundles
+- PHASE-06: Managed worker pools + Worker Supervisor
+- PHASE-07: Lease router + autoscaling
+- PHASE-08: Telemetry aggregator
+- PHASE-09: Tron dashboard realignment
+- PHASE-10: Windows hardening + CI + MSI + release gate
+- PHASE-11: Native gateway evaluation (decision phase)
+
+Each phase has a written completion report under `handoff/realignment/`.
 
 ---
 
-## ADR-003 — Native HTTP.sys Gateway Substrate
+## ADR-003 — MCP Gateway Substrate Decision
 
-[Full ADR →](ADR-003-mcp-gateway-substrate-decision)
+[Read the full ADR →](ADR-003-mcp-gateway-substrate-decision)
 
 | Field | Value |
 |---|---|
-| Status | Accepted — shipped at v0.9.0 (PHASE-12) |
-| Date | 2026-05-02 |
-| Topic | The only shipping gateway substrate is `NativeHttpSysGatewayAdapter` |
+| **Status** | Accepted |
+| **Date** | 2026-05-02 |
+| **Topic** | Keep the external supervised substrate for v0.6.x; defer a native HTTP.sys substrate |
 
-**Core decision:** The in-process Win32 HTTP.sys adapter (`NativeHttpSysGatewayAdapter` behind `IMcpGateway`) is the only shipping MCP gateway substrate. The legacy external gateway binary approach was retired at v0.9.0 when PHASE-12 landed. `cfg.mcpGateway.type` is retained for backward-compatible JSON deserialization only — the runtime always constructs `NativeHttpSysGatewayAdapter`.
+**The decision:**
+- Keep the external supervised substrate as the v0.6.x default gateway substrate behind the existing `IMcpGateway` adapter.
+- Defer the in-process HTTP.sys adapter to a conditional future phase (working name PHASE-12) gated on five named operational triggers.
 
-**Why native HTTP.sys:**
+**Five triggers that would activate PHASE-12:**
 
-- Zero external binary to install — gateway ships inside `MasterControlServiceHost.exe`.
-- Windows-native first principle (ADR-002 §10 / `.claude/rules/10-windows-native-cpp.md`).
-- Operator install friction trigger from ADR-003's §"triggers" was observed — PHASE-12 was activated.
-- Full adapter abstraction (`IMcpGateway`) ensures substrate-agnosticism of all prior phases.
+```mermaid
+flowchart LR
+    classDef trigger fill:#1a0f00,stroke:#FFA500,color:#FFE6BF;
+    classDef phase fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-**What this means for operators:** no separate gateway binary to download, configure, or keep updated. Install the MSI and the gateway is live on TCP 8080 immediately.
+    T1[1. Measured throughput cap<br/>under real load]:::trigger
+    T2[2. Confirmed session-affinity<br/>break under load]:::trigger
+    T3[3. external-substrate release-cadence<br/>stall vs MCP spec]:::trigger
+    T4[4. Operator install friction<br/>blocks adoption]:::trigger
+    T5[5. ADR-002 §11 vendoring<br/>policy change]:::trigger
+
+    P12[PHASE-12<br/>the in-process HTTP.sys adapter]:::phase
+
+    T1 -.->|"any one triggers"| P12
+    T2 -.-> P12
+    T3 -.-> P12
+    T4 -.-> P12
+    T5 -.-> P12
+```
+
+**Why now:** the realignment package's adapter abstraction (ADR-002 §2) makes this decision cheap and reversible. Committing to a 7-18 week native rebuild without measured operational evidence would violate ADR-002 §10's "do not claim runtime behavior unless directly proven" principle. The five triggers are the mechanism by which evidence-once-available revisits the decision.
+
+The full decision matrix, native gateway requirements, migration plan, and external-substrate operational limitations report live in [`docs/implementation/PHASE-11-NATIVE-GATEWAY-EVALUATION.md`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/PHASE-11-NATIVE-GATEWAY-EVALUATION.md).
 
 ---
 
-## ADR format
+## How ADRs are written here
 
-Every ADR follows the Nygard template:
+Format (mirrors [Michael Nygard's classic ADR template](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions)):
 
 ```markdown
 ## ADR-NNN — Short title
@@ -144,15 +162,31 @@ Every ADR follows the Nygard template:
 - Builds on / Supersedes / Related: cross-links
 
 ### Context
+What forces are pulling on this decision?
+
 ### Decision
+The single sentence outcome, plus the bullet list of consequences it locks.
+
 ### What this ADR does NOT change
+Boundary statements — what stays the same.
+
 ### What this ADR explicitly changes
+Boundary statements — what is different now.
+
 ### Consequences
+Positive, negative, neutral.
+
 ### References
+Cross-links to phases, contracts, code.
 ```
+
+If a decision is reversed, the ADR is **not** edited — a new ADR is written that supersedes it, and both stay in the record. This preserves the audit trail.
 
 ---
 
-## Related pages
+## Cross-references
 
-[ADR-001](ADR-001-lan-client-control-plane) · [ADR-002](ADR-002-gateway-first-mcp-realignment) · [ADR-003](ADR-003-mcp-gateway-substrate-decision) · [Architecture](Architecture) · [Gateway](Gateway) · [Versions](Versions)
+- **Phase-by-phase implementation timeline** → [Versions](Versions)
+- **Forbidden patterns enforced by ADR-002** → [docs/implementation/FORBIDDEN-CONTRACT-GREP-LIST.md](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/FORBIDDEN-CONTRACT-GREP-LIST.md)
+- **Architecture overview** → [Architecture](Architecture)
+- **Gateway substrate runtime** → [Gateway](Gateway)

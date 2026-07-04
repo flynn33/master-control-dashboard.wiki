@@ -1,110 +1,55 @@
 # Onboarding
 
-> **Type:** Tutorial · **Audience:** Operators connecting an AI client to MCOS for the first time · **Version:** v0.11.0-alpha.1 · **Time:** 5–10 minutes per client type
+![phase](https://img.shields.io/badge/landed-PHASE--04-00aacc?style=flat-square)
+![client%20types](https://img.shields.io/badge/client%20types-5-1cf2c1?style=flat-square)
+![manual%20path](https://img.shields.io/badge/manual%20setup-first--class-00f6ff?style=flat-square)
 
-MCOS generates a per-client-type **Onboarding Profile** on demand. The profile contains the exact config snippet the client needs, step-by-step manual instructions, verification steps, and any caveats for that client's quirks. Every profile is generated from the live runtime state — the URLs and ports in the snippet always match what is actually running.
-
-Five client types are supported: `claude-code`, `codex`, `grok`, `chatgpt`, and `generic`. An unknown client type falls through to `generic`.
-
-> **LAN-trust posture:** `auth=none, trust=lan`. App-layer authentication is intentionally deferred to the retail build. Do not attempt to add auth to the onboarding flow.
+Connecting an AI client to MCOS is a one-time operation. MCOS hands the client a per-client-type **Onboarding Profile** that tells the client exactly what URL to use, what transport to speak, and what governance posture to expect. Manual setup is always first-class — every profile shows step-by-step instructions in plain language alongside the copyable config snippet.
 
 ---
 
-## Profile generation flow
+## How to onboard, in 90 seconds
 
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart TB
-    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+### The dashboard path (recommended)
+1. Open `http://<mcos-host>:7300/` in a browser.
+2. Click **Onboarding** in the left nav.
+3. Pick the tab matching your client (`claude-code`, `codex`, `grok`, `chatgpt`, `generic-mcp`).
+4. Read the **Manual setup** numbered steps once.
+5. Click **Copy** next to the config snippet you need.
+6. Paste it into your client's config file (path shown in the manual setup steps).
+7. Restart the client.
 
-    Req["GET /api/onboarding/{clientType}"]:::ext
-    OPS["OnboardingProfileService\nnormalizeClientType()"]:::core
-    Config["mcos.config.json\nlistenPort, mcpPath, instanceName"]:::store
-    GWState["IMcpGateway.CurrentStatus()\nlive mcpUrl + state"]:::core
-    GovURL["governanceBundleUrl\n/api/governance/bundles/{platform}"]:::core
-    Template["Per-client template\nsnippet shape + caveats + instructions"]:::core
-    Profile["OnboardingProfile\nreturned as JSON"]:::pool
+### The PowerShell path (for scripting / SSH-only hosts)
+```powershell
+# Pull the profile JSON
+$profile = Invoke-RestMethod 'http://<mcos-host>:7300/api/onboarding/claude-code'
 
-    Req --> OPS
-    Config --> OPS
-    GWState --> OPS
-    GovURL --> OPS
-    Template --> OPS
-    OPS --> Profile
+# See the manual instructions
+$profile.manualInstructions
+
+# See the copyable snippets
+$profile | Select-Object -ExpandProperty configSnippets | Format-List label, fileName, content
+
+# Save the snippet content to the destination the manual instructions named
+$profile.configSnippets[0].content | Out-File -FilePath '<destination-from-step-3>' -Encoding utf8
 ```
 
-The profile is assembled on every request. No caching — if you change the gateway port and call the endpoint again, the snippet in the response immediately reflects the new port.
+The exact destination path is in `manualInstructions` because each client has its own convention. The profile is regenerated on every request, so the URLs and ports always match the live config.
 
 ---
 
-## Onboarding profile structure
-
-Every profile is a JSON document with these top-level fields:
-
-| Field | Notes |
-| --- | --- |
-| `clientType` | Slug: `claude-code`, `codex`, `grok`, `chatgpt`, or `generic` |
-| `displayName` | Human label shown in the dashboard onboarding tab |
-| `discoveryUrl` | `GET /.well-known/mcos.json` — machine-readable discovery document |
-| `gatewayMcpUrl` | The MCP URL the client should target — e.g. `http://host:8080/mcp` |
-| `governanceBundleUrl` | Points to `/api/governance/bundles/{platform}` |
-| `authRequired` | Always `false` — ADR-002 §1 |
-| `trust` | Always `lan` |
-| `instanceId` | The MCOS instance the client is connecting to |
-| `manualInstructions` | Numbered prose steps for human operators |
-| `configSnippets[]` | Each has `label`, `description`, optional `fileName`, and `content` |
-| `verificationSteps[]` | Numbered prose — how to confirm it worked |
-| `caveats[]` | Client-specific constraints or known limitations |
-
----
-
-## End-to-end: first connect sequence
-
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-sequenceDiagram
-    autonumber
-    participant Op as Operator
-    participant Client as AI client (LAN)
-    participant MCOS as MCOS :7300
-    participant GW as MCP Gateway :8080
-
-    Op->>MCOS: GET /api/onboarding/{clientType}
-    MCOS-->>Op: OnboardingProfile\n(snippet + instructions + verificationSteps + caveats)
-
-    Op->>Op: read caveats[], read manualInstructions
-    Op->>Op: copy configSnippets[0].content
-    Op->>Client: paste snippet into client config, save
-
-    Client->>Client: restart / reload config
-
-    Client->>MCOS: GET /.well-known/mcos.json
-    MCOS-->>Client: DiscoveryDocument\n(gatewayMcpUrl, governanceBundleUrl, onboardingPaths)
-
-    Client->>GW: POST /mcp  tools/list
-    GW-->>Client: 126 tools from registered pools
-
-    Client->>MCOS: POST /api/telemetry/heartbeat\nX-MCOS-Client-Id: {clientId}
-    MCOS-->>Client: succeeded=true, isOperatorFallback=false
-
-    note over Client,MCOS: Client now in /api/clients roster.\nOperator can grant privileges via\nPOST /api/clients/{id}/privileges.
-```
-
----
-
-## Client walk-throughs
+## How to onboard each client type
 
 ### Claude Code
+1. Pull the profile: dashboard **Onboarding → claude-code**, or `GET /api/onboarding/claude-code`.
+2. Copy the `.mcp.json` snippet.
+3. Paste it into the project root or user-level Claude Code config:
+   - Project-level: `<project>/.mcp.json`
+   - User-level: `~/.claude/mcp.json` (or platform equivalent)
+4. Restart Claude Code.
+5. Verify: in Claude Code, the `mcos-gateway` server should appear in the tools list. Try invoking any tool — Claude Code's MCP indicator should show the request landing.
 
-**Onboarding URL:** `GET http://<mcos-host>:7300/api/onboarding/claude-code`
-
-The snippet is a `.mcp.json` fragment. Place it at the project root (project-level) or in the user-level Claude Code config directory (user-level).
-
-**Snippet shape:**
-
+The snippet looks like:
 ```json
 {
   "mcpServers": {
@@ -115,112 +60,185 @@ The snippet is a `.mcp.json` fragment. Place it at the project root (project-lev
   }
 }
 ```
+Port 8080 is the default `mcpGateway.listenPort`; the snippet auto-templates from the live config.
 
-**Install steps:**
+### Codex
+1. Pull the profile: dashboard **Onboarding → codex**, or `GET /api/onboarding/codex`.
+2. Copy the snippet.
+3. Paste into `~/.codex/config.json` (or wherever your Codex install reads from).
+4. Restart Codex.
+5. Verify with a Codex tools/list operation.
 
-1. Fetch the profile:
-   ```powershell
-   $p = Invoke-RestMethod 'http://<mcos-host>:7300/api/onboarding/claude-code'
-   $p.configSnippets[0].content
-   ```
-2. Copy the snippet content.
-3. Paste into `.mcp.json` at the project root, or into the user-level config (`%USERPROFILE%\.claude\mcp.json`).
-4. Restart Claude Code.
-5. Verify: the `mcos-gateway` server appears in Claude Code's connected MCP servers list.
+### Grok
+1. Pull the profile: dashboard **Onboarding → grok**, or `GET /api/onboarding/grok`.
+2. Apply the snippet to your xAI / Grok MCP integration config.
+3. Restart Grok.
+4. Verify: Grok-side MCP browser should list `mcos-gateway`.
 
-**Verification from PowerShell:**
+### ChatGPT (connector-edge)
+1. Pull the profile: dashboard **Onboarding → chatgpt**, or `GET /api/onboarding/chatgpt`.
+2. Read the `caveats[]` block — connector-edge has constraints the other clients don't.
+3. Apply the snippet per the manual instructions. A small ChatGPT-side companion utility may be needed once it ships (deferred work).
+4. Verify per the profile's `verificationSteps`.
+
+### Generic MCP client
+For any MCP-compliant client:
+1. Pull the profile: `GET /api/onboarding/generic-mcp`.
+2. Use `gatewayMcpUrl` (e.g. `http://<host>:8080/mcp`) and `transport=streamable_http`.
+3. Tell the client `auth=none` / `trust=lan`.
+4. Restart and verify with a `tools/list` request.
+
+---
+
+## How to verify it worked
+
+After restart, run a quick check:
 
 ```powershell
+# From any host on the LAN — should return a tool list
 Invoke-RestMethod -Method POST -Uri "http://<mcos-host>:8080/mcp" `
   -ContentType 'application/json' `
   -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-After Claude Code connects, its `clientId` appears in `/api/clients` with a fresh `lastSeenUtc`. See [LAN-Clients](LAN-Clients).
+If that works but your client doesn't see tools, the issue is on the client side. If it doesn't work even from PowerShell, see [Troubleshooting](Troubleshooting) for LAN discovery and gateway listener diagnostics.
 
----
-
-### Codex
-
-**Onboarding URL:** `GET http://<mcos-host>:7300/api/onboarding/codex`
-
-Codex speaks the same Streamable HTTP transport. The profile produces a config block shaped for Codex's config directory.
-
-**Install steps:**
-
-1. Fetch the profile:
-   ```powershell
-   Invoke-RestMethod 'http://<mcos-host>:7300/api/onboarding/codex' |
-     Select-Object -ExpandProperty configSnippets | Format-List label, content
-   ```
-2. Paste the snippet into `~/.codex/config.json` — the `manualInstructions` field specifies the exact path for the detected OS.
-3. Restart Codex.
-4. Verify with a Codex `tools/list` operation — `mcos-gateway` should appear.
-
----
-
-### Grok
-
-**Onboarding URL:** `GET http://<mcos-host>:7300/api/onboarding/grok`
-
-Grok's xAI MCP integration uses the same Streamable HTTP path as Claude Code and Codex. The profile carries an explicit `caveats[]` array for any Grok-specific constraints known at time of release.
-
-**Install steps:**
-
-1. Fetch the profile and read the `caveats[]` block first.
-2. Apply the snippet to your xAI / Grok MCP integration config per the `manualInstructions` field.
-3. Restart Grok.
-4. Confirm `mcos-gateway` appears in Grok's MCP server list.
-
----
-
-### ChatGPT (connector-edge)
-
-**Onboarding URL:** `GET http://<mcos-host>:7300/api/onboarding/chatgpt`
-
-ChatGPT's connector-edge runtime adds constraints the other clients do not have. **Always read the `caveats[]` block before applying the snippet.** The profile includes a usable manual config and verification steps.
-
-**Install steps:**
-
-1. Fetch the profile and read caveats:
-   ```powershell
-   $p = Invoke-RestMethod 'http://<mcos-host>:7300/api/onboarding/chatgpt'
-   $p.caveats
-   $p.manualInstructions
-   ```
-2. Follow the `manualInstructions` for the connector-edge configuration.
-3. Verify per `verificationSteps` in the profile.
-
-> **Note:** A companion utility may be required depending on the connector-edge version in use. Check `caveats[]` for current status — this is deferred work tracked against the next retail iteration.
-
----
-
-### Generic MCP
-
-**Onboarding URL:** `GET http://<mcos-host>:7300/api/onboarding/generic`
-
-For any MCP-compliant client not in the list above. The profile provides:
-
-- `gatewayMcpUrl` — connect here with `transport=streamable_http`
-- `authRequired=false`, `trust=lan` — no credentials needed
-- `discoveryUrl` — for clients that can consume the discovery document directly
-- `governanceBundleUrl` — for clients that support governance bundles
-
+You can also watch presence land in real time:
 ```powershell
-$p = Invoke-RestMethod 'http://<mcos-host>:7300/api/onboarding/generic'
-Write-Host "Connect to: $($p.gatewayMcpUrl)"
-Write-Host "Transport:  streamable_http"
-Write-Host "Auth:       $($p.authRequired)"
-Write-Host "Trust:      $($p.trust)"
+# Before client restart
+$before = (Invoke-RestMethod 'http://<mcos-host>:7300/api/telemetry/clients').Count
+
+# Restart your AI client now ...
+
+# After client connects
+$after = (Invoke-RestMethod 'http://<mcos-host>:7300/api/telemetry/clients').Count
+Write-Host "Clients: $before -> $after"
 ```
 
-**Generic snippet shape** (from `onboarding-profile.generic.template.json`):
+If the count stays the same, your client is not heartbeating MCOS — that's normal for clients that don't speak the heartbeat protocol. The presence roster only shows heartbeat-aware clients.
+
+---
+
+## How to give a client a governance bundle
+
+Some clients are configured to apply a Forsetti governance bundle when they connect. Bundles are platform-scoped:
+
+```powershell
+# Pull a bundle
+Invoke-RestMethod 'http://<mcos-host>:7300/api/governance/bundles/windows' |
+  ConvertTo-Json -Depth 6 | Out-File 'mcos-governance-windows.json' -Encoding utf8
+
+# Hand the file to the client per its convention
+```
+
+Or, from the dashboard: **Governance → Governance bundles** → tab the platform → **Download bundle JSON**.
+
+See [CLU Governance](CLU-Governance) for what's in the bundle and how clients consume it.
+
+---
+
+## How to onboard via DNS-SD (zero-config)
+
+Capable clients can chain: discover MCOS via Bonjour → fetch the discovery doc → fetch the right onboarding profile — without operator intervention.
+
+```bash
+# macOS
+dns-sd -B _mcos._tcp
+dns-sd -L mcos-<instanceId> _mcos._tcp local
+
+# Linux
+avahi-browse _mcos._tcp
+```
+
+The PTR record + TXT fields tell the client everything it needs (gateway URL, governance URL, onboarding paths, auth posture). Most AI clients today still expect a human to copy + paste a snippet; DNS-SD onboarding is forward-compatible for the day they catch up.
+
+For the wire-level details see [LAN Discovery](LAN-Discovery).
+
+---
+
+## Reference
+
+The rest of this page describes what's in a profile and why the surface looks the way it does. Skim if you're configuring something unusual.
+
+### The five client types
+
+```mermaid
+flowchart LR
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef client fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
+
+    Service[OnboardingProfileService<br/>/api/onboarding/{clientType}]:::accent
+
+    Service --> ClaudeCode[/claude-code/]:::client
+    Service --> Codex[/codex/]:::client
+    Service --> Grok[/grok/]:::client
+    Service --> ChatGPT[/chatgpt connector-edge/]:::client
+    Service --> Generic[/generic-mcp/]:::client
+```
+
+`OnboardingProfileService::knownClientTypes()` lists the slugs. An unknown clientType falls through to `generic-mcp` so any MCP-compliant client can still onboard.
+
+---
+
+## 2. The profile structure
+
+Every profile is a `OnboardingProfile` JSON document containing:
+
+| Field | What it is |
+|---|---|
+| `clientType` | The slug (`claude-code`, `codex`, etc.) |
+| `displayName` | Human label for the dashboard |
+| `gatewayMcpUrl` | The single MCP URL the client should target — pulled live from the gateway's current state |
+| `transport` | `streamable_http` for most clients; some legacy paths use `stdio`. **Alpha compatibility note:** the gateway serves the POST-only Streamable HTTP subset — every response is a single JSON body, no SSE stream is offered (`GET /mcp` returns `405` with `Allow: POST`, as the MCP spec permits), and the standard `Mcp-Session-Id` header is honored for sticky session routing. Clients that require an SSE stream should use the companion utility's stdio bridge. |
+| `authRequired` | **Always `false`** for the AI-client surface. ADR-002 §1. |
+| `trust` | **Always `lan`**. ADR-002 §1. |
+| `governanceBundleUrl` | Pointer to `/api/governance/bundles/{platform}` |
+| `discoveryDocumentUrl` | `/.well-known/mcos.json` |
+| `instanceId` | The MCOS instance the client is onboarding against |
+| `manualInstructions` | Numbered step-by-step prose; copy-paste-able by humans |
+| `configSnippets[]` | Each snippet has `label`, `description`, optional `fileName`, and the `content` to copy |
+| `verificationSteps[]` | Numbered prose for "how to confirm it worked" |
+| `caveats[]` | Anything the client must know that breaks the simple model |
+
+`testOnboardingProfileLinksToGovernanceBundleUrl` pins the schema link from PHASE-04. ADR-002 §5 forbids `authRequired=true` on this surface.
+
+---
+
+## 3. Connect a Claude Code client
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Op as Operator
+    participant CC as Claude Code
+    participant MCOS as MCOS
+
+    Op->>MCOS: Open dashboard /api/onboarding/claude-code (in browser)
+    MCOS-->>Op: OnboardingProfile rendered<br/>(manual instructions + .mcp.json snippet)
+    Op->>Op: Copy the snippet (Copy button on the dashboard)
+
+    note over Op,CC: Operator pastes snippet into client config
+
+    Op->>CC: Edit .mcp.json under the client config root<br/>paste snippet<br/>save
+    Op->>CC: Restart Claude Code
+
+    CC->>MCOS: GET /.well-known/mcos.json<br/>(discovery handshake)
+    MCOS-->>CC: DiscoveryDocument
+
+    CC->>MCOS: POST {gatewayMcpUrl}/mcp<br/>tools/list
+    MCOS-->>CC: tool list aggregated from registered pools
+
+    note over CC: Claude Code now sees<br/>MCOS-managed tools.
+```
+
+**Manual snippet (copy from the dashboard, ports auto-templated):**
 
 ```json
 {
   "mcpServers": {
-    "mcos": {
-      "url": "http://{mcosHost}:8080/mcp"
+    "mcos-gateway": {
+      "type": "streamable_http",
+      "url": "http://<host>:8080/mcp"
     }
   }
 }
@@ -228,100 +246,125 @@ Write-Host "Trust:      $($p.trust)"
 
 ---
 
-## Profile-fetch, install, verify sequence
+## 4. Connect a Codex client
+
+Codex consumes the same Streamable HTTP endpoint. The profile produces the right config block for Codex's `.codex` directory.
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart LR
-    classDef core fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef bad fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
+    classDef step fill:#031018,stroke:#00F6FF,color:#E6FCFF;
 
-    Fetch["1. Fetch profile\nGET /api/onboarding/{type}"]:::core
-    ReadCaveats["2. Read caveats[]\nbefore touching client config"]:::core
-    Install["3. Install snippet\nto client config file"]:::ext
-    Restart["4. Restart client"]:::ext
-    Verify1["5a. Client lists tools\nGET /mcp tools/list - 126 tools"]:::pool
-    Verify2["5b. Check roster\nGET /api/clients"]:::pool
-    Verify3["5c. Heartbeat check\nPOST /api/telemetry/heartbeat"]:::pool
-    GovBundle["6. Optional: deliver\ngovernance bundle"]:::core
-    Done([Client connected and attributed]):::pool
-
-    Fail["Retry or check\n/api/diagnostics/events"]:::bad
-
-    Fetch --> ReadCaveats
-    ReadCaveats --> Install
-    Install --> Restart
-    Restart --> Verify1
-    Verify1 -->|126 tools visible| Verify2
-    Verify1 -->|tools missing| Fail
-    Verify2 --> Verify3
-    Verify3 --> GovBundle
-    GovBundle --> Done
+    A[Open<br/>dashboard Onboarding tab]:::step --> B[Pick 'codex']:::step
+    B --> C[Click Copy on the<br/>Streamable HTTP snippet]:::step
+    C --> D[Paste into<br/>~/.codex/config.json]:::step
+    D --> E[Restart codex]:::step
 ```
 
 ---
 
-## Verifying a successful connection
+## 5. Connect Grok
 
-After the client restarts, confirm it appears in the client roster:
-
-```powershell
-# List all known clients — new client should appear here
-Invoke-RestMethod http://localhost:7300/api/clients |
-  Format-Table id, name, lastSeenUtc -AutoSize
-```
-
-A client auto-registers on its first MCP request through the gateway. The `lastSeenUtc` timestamp updates on every heartbeat or request.
-
-If the client does not appear after reconnecting:
-
-1. Confirm the MCP request reached the gateway:
-   ```powershell
-   Invoke-RestMethod http://localhost:8080/health
-   ```
-2. Confirm the pool has Ready instances:
-   ```powershell
-   Invoke-RestMethod http://localhost:7300/api/pools | Format-Table poolId, state -AutoSize
-   ```
-3. Check diagnostics for connection-related errors:
-   ```powershell
-   Invoke-RestMethod 'http://localhost:7300/api/diagnostics/events?severity=error' |
-     ConvertTo-Json -Depth 4
-   ```
+Grok's xAI MCP integration follows the same Streamable HTTP path. The profile carries an explicit caveat block for any Grok-specific quirks.
 
 ---
 
-## Governance bundle delivery
+## 6. Connect ChatGPT (connector-edge)
 
-If the client supports governance bundles, deliver the bundle after onboarding:
-
-```powershell
-# Download the Windows-platform CLU/Forsetti bundle
-Invoke-RestMethod 'http://<mcos-host>:7300/api/governance/bundles/windows' |
-  ConvertTo-Json -Depth 6 | Out-File 'mcos-governance-windows.json' -Encoding utf8
-```
-
-See [CLU-Governance](CLU-Governance) for what the bundle contains and how clients consume it.
+ChatGPT is special because the connector-edge runtime adds constraints the other clients do not. The `chatgpt` profile documents these constraints in the `caveats[]` array. The profile itself still ships a usable manual config plus verification steps; the operator may also need to apply a small ChatGPT-side companion utility once it ships (deferred work — see `mcos-memory.recall(tags=['deferred'])`).
 
 ---
 
-## API surface
+## 7. Connect a generic MCP client
+
+Any MCP-compliant client lands here. Profile content is the simplest of the five — just the gateway URL, the transport flag (`streamable_http`), the trust posture, and the discovery + governance pointers.
+
+---
+
+## 8. The dashboard's Onboarding panel
+
+The browser dashboard's **Onboarding** destination (PHASE-09) is the most-used path. It exposes:
+
+- A tab strip for the five client types
+- The live profile rendered inline (manual instructions, snippets, verification, caveats)
+- A **Copy** button on every snippet that uses `navigator.clipboard.writeText`
+- A summary line showing the live `gatewayMcpUrl` + `authRequired=false` + `trust=lan`
+
+Manual setup paths are always first-class on this panel: prose instructions are presented before the copyable snippet, not buried below.
+
+```mermaid
+flowchart TB
+    classDef ui fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+
+    Dash[Dashboard /onboarding]:::ui
+    Dash --> Tabs{client type<br/>tabs}
+    Tabs --> CC[claude-code panel]
+    Tabs --> CX[codex panel]
+    Tabs --> GR[grok panel]
+    Tabs --> CT[chatgpt panel]
+    Tabs --> GN[generic-mcp panel]
+
+    CC --> Manual[Manual instructions<br/>numbered prose]
+    CC --> Snip[Config snippets<br/>each with Copy]
+    CC --> Verify[Verification steps]
+    CC --> Caveats[Caveats]
+```
+
+---
+
+## 9. The 'manual setup is first-class' rule
+
+ADR-002 forbids removing manual setup paths. Every profile must show:
+
+1. Manual instructions in prose, before the snippet block.
+2. A copyable snippet generated from the live config (so the URL and ports are always accurate).
+3. Verification steps the operator can follow without further reference.
+4. Caveats — anything the client surface needs to know that breaks the simple model.
+
+This serves three audiences:
+
+- **Operators reading the dashboard**, who copy a snippet directly.
+- **Operators reading the docs in a non-graphical environment** (e.g. SSH-only Server Core), who follow the prose.
+- **Future maintainers** who need to rebuild from first principles when a client's config format changes.
+
+---
+
+## 10. HTTP routes
 
 | Method | Route | Returns |
-| --- | --- | --- |
-| `GET` | `/api/onboarding` | Index of all five profile slugs |
-| `GET` | `/api/onboarding/claude-code` | `OnboardingProfile` for Claude Code |
-| `GET` | `/api/onboarding/codex` | `OnboardingProfile` for Codex |
-| `GET` | `/api/onboarding/grok` | `OnboardingProfile` for Grok |
-| `GET` | `/api/onboarding/chatgpt` | `OnboardingProfile` for ChatGPT connector-edge |
-| `GET` | `/api/onboarding/generic` | `OnboardingProfile` for any MCP-compliant client |
+|---|---|---|
+| `GET` | `/api/onboarding` | Index of all profiles |
+| `GET` | `/api/onboarding/{clientType}` | One `OnboardingProfile` JSON document |
 
-An unrecognized `{clientType}` slug falls through to the `generic` profile — no 404.
+Test pinning: `testOnboardingProfileLinksToGovernanceBundleUrl` and the per-clientType slug round-trips.
 
 ---
 
-## Related pages
+## 11. The discovery handshake
 
-[LAN-Discovery](LAN-Discovery) · [LAN-Clients](LAN-Clients) · [Client-Config-Bundle](Client-Config-Bundle) · [Claude-Code-Plugin](Claude-Code-Plugin) · [CLU-Governance](CLU-Governance) · [Privileges](Privileges) · [Gateway](Gateway) · [Troubleshooting](Troubleshooting)
+The discovery document at `/.well-known/mcos.json` includes the onboarding paths, so clients that already speak DNS-SD discovery never need to know the URL pattern manually:
+
+```json
+{
+  "onboarding": {
+    "paths": [
+      { "clientType": "claude-code",   "url": "http://<host>:7300/api/onboarding/claude-code" },
+      { "clientType": "codex",         "url": "http://<host>:7300/api/onboarding/codex" },
+      { "clientType": "grok",          "url": "http://<host>:7300/api/onboarding/grok" },
+      { "clientType": "chatgpt",       "url": "http://<host>:7300/api/onboarding/chatgpt" },
+      { "clientType": "generic-mcp",   "url": "http://<host>:7300/api/onboarding/generic-mcp" }
+    ]
+  }
+}
+```
+
+A capable client can chain: discover via DNS-SD → fetch the well-known discovery document → fetch its `clientType` profile → apply the snippet — all without operator intervention. Most clients today still expect a human to copy and paste; the discovery path is forward-compatible for the day they catch up.
+
+---
+
+## 12. Cross-references
+
+- **What's discoverable on the LAN** → [LAN Discovery](LAN-Discovery)
+- **What governance bundle to expect** → [CLU Governance](CLU-Governance)
+- **Dashboard onboarding panel** → [Dashboard](Dashboard) §Onboarding
+- **Schema** → [`docs/implementation/schemas/onboarding-profile.schema.json`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/docs/implementation/schemas/onboarding-profile.schema.json)
+- **Forbidden auth=true** → ADR-002 §1, FORBIDDEN-CONTRACT §1.7b

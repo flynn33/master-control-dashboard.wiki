@@ -1,213 +1,306 @@
 # Tron UI Theme
 
-> **Type:** Reference · **Audience:** Anyone building on or extending MCOS operator surfaces · **Version:** v0.11.0-alpha.1
-
 ![accent](https://img.shields.io/badge/accent-%2300F6FF-00f6ff?style=flat-square)
-![bg](https://img.shields.io/badge/bg-%23031018-031018?style=flat-square&labelColor=031018&color=00f6ff)
-![type](https://img.shields.io/badge/type-Bahnschrift%20%2F%20Segoe%20UI%20Variable-1cf2c1?style=flat-square)
-![motion](https://img.shields.io/badge/motion-feedback%20only-5a00e8?style=flat-square)
-![corners](https://img.shields.io/badge/corner%20radius-0px-ff00d9?style=flat-square)
+![type](https://img.shields.io/badge/type-Bahnschrift%20SemiCondensed-031018?style=flat-square)
+![corner radius](https://img.shields.io/badge/corner%20radius-0-00aacc?style=flat-square)
+![motion](https://img.shields.io/badge/motion-feedback%20only-1cf2c1?style=flat-square)
+![reduced motion](https://img.shields.io/badge/prefers--reduced--motion-respected-5a00e8?style=flat-square)
 
-The MCOS operator surfaces — WinUI Shell and browser dashboard — share a single visual identity: **Tron-styled, cyan-on-blue-black, hard edges, Bahnschrift type, and motion as feedback rather than decoration.** A screenshot of either surface looks identical in palette and rhythm to the other.
+> **The product is intentionally Tron-styled: cyan on blue-black, hard edges, Bahnschrift type, and motion as feedback rather than decoration.**
+> The shell and the browser admin UI share the same palette so a screenshot of one looks like a screenshot of the other.
 
 ---
 
-## Palette
+## 1. Mental model
 
 ```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
 flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef ext fill:#031827,stroke:#5AE8FF,color:#A8DCFF;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
 
-    DEEP["#031018 - Deep navy background"]:::accent
-    PANEL["#031827 - Panel / card surface"]:::ext
-    GREEN["#1cf2c1 - Neon green - pool Ready / success"]:::pool
-    MAGENTA["#ff00d9 - Magenta - warn / governance / error"]:::gov
-    PURPLE["#5A00E8 - Purple - line color / store / accent-2"]:::store
-    WHITE["#E6FCFF - White-cyan - primary text"]:::accent
+    Tokens[Design tokens<br/>palette + type + spacing]:::accent
+    Tokens --> Shell[App.xaml<br/>WinUI shell]:::good
+    Tokens --> Web[styles.css<br/>browser dashboard]:::good
+    Shell --> Op((Operator)):::accent
+    Web --> Op
 ```
 
-| Token | Hex | Role |
-|---|---|---|
-| Deep background | `#031018` | Page / window background, `classDef core` fill |
-| Panel surface | `#031827` | Card backgrounds, `classDef ext` fill |
-| Panel dark | `#0a1018` | Deeper inset, `classDef store` base |
-| Cyan accent | `#00F6FF` | Primary stroke, interactive focus, eyebrow text, border highlights |
-| Neon green | `#1cf2c1` | Success / Ready / healthy states, `classDef pool` stroke |
-| Magenta | `#ff00d9` | Warning / governance / error / critical, `classDef gov` stroke |
-| Purple | `#5A00E8` | Secondary line color, store borders, diagram `lineColor` |
-| White-cyan | `#E6FCFF` | Primary text on dark backgrounds |
-| Muted cyan | `#A8DCFF` | Secondary text, `classDef ext` color |
-| Pool text | `#a8efe0` | Text on pool-state surfaces |
-| Gov text | `#ffd1f3` | Text on governance / warn surfaces |
-| Purple text | `#d4c4ff` | Text on store / purple-accent surfaces |
+A single token catalog feeds both surfaces. Editing the palette in one place updates both.
 
 ---
 
-## Semantic color assignments
+## 2. Palette
 
-### State colors
+```mermaid
+flowchart LR
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef bg fill:#010205,stroke:#7DFFFF,color:#E6FCFF;
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef warn fill:#1a0f00,stroke:#FFC857,color:#FFE6BF;
+    classDef bad fill:#1a0008,stroke:#FF6A80,color:#FFC0CB;
 
-| State | Color | Hex | Used on |
-|---|---|---|---|
-| Ready / healthy / ok | Neon green | `#1cf2c1` | Pool state chip, health badge, self-test pass |
-| Starting / provisioning | Cyan | `#00F6FF` | Lifecycle transition chips |
-| Draining | Magenta dim | `#ff00d9` at 60% opacity | Pool drain state |
-| Quarantined / warn | Magenta | `#ff00d9` | Pool quarantine, warn severity events |
-| Error / critical | Magenta bright | `#ff00d9` + alert chip | Error events, critical alerts |
-| Stopped / disabled | Muted cyan | `#A8DCFF` at 40% opacity | Stopped pool, disabled client |
-| Unavailable | Muted cyan | `#75c5cf` | `-1.0` sentinel metric display |
-
-### Diagram class definitions
-
-Every Mermaid diagram in this wiki uses this exact init block and class set:
-
-```
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
+    A[#00F6FF<br/>ShellAccentBrush]:::accent
+    Aa[#7DFFFF<br/>ShellAccentBrightBrush]:::accent
+    G[#1CF2C1<br/>SuccessBrush]:::good
+    W[#FFC857<br/>WarningBrush]:::warn
+    D[#FF6A80<br/>DangerBrush]:::bad
+    P[#031018<br/>PanelFillBrush]:::bg
 ```
 
-| Class name | Fill | Stroke | Text | Use |
-|---|---|---|---|---|
-| `accent` / `core` | `#031018` | `#00F6FF` | `#E6FCFF` | Core MCOS components |
-| `ext` / `client` | `#031827` | `#5AE8FF` | `#A8DCFF` | External clients, LAN peers |
-| `pool` / `terminal` | `#031a14` | `#1cf2c1` | `#a8efe0` | Worker pools, success terminals |
-| `gov` / `bad` | `#1a0a18` | `#ff00d9` | `#ffd1f3` | Governance gates, warn/error nodes |
-| `store` | `#0a0a1a` | `#5a00e8` | `#d4c4ff` | Persistent stores, secondary accent |
+### Token table
+
+| Token | Hex | Use |
+| --- | --- | --- |
+| `ShellAccentBrush` | `#00F6FF` | Primary accent — borders, active states, CTAs |
+| `ShellAccentBrightBrush` | `#7DFFFF` | Hover and pressed accent |
+| `ShellHotGlowBrush` | `#2200F6FF` (22 alpha) | Diffuse glow under hot elements |
+| `TextPrimaryBrush` | `#E6FCFF` | Body and label text |
+| `TextMutedBrush` | `#8CB7C4` | Secondary text |
+| `TextFaintBrush` | `#6A8B95` | Disabled and empty-state text |
+| `SuccessBrush` | `#1CF2C1` | OK states, 2xx events |
+| `WarningBrush` | `#FFC857` | Caution states, 4xx events |
+| `DangerBrush` | `#FF6A80` | Failure, 5xx events |
+| `PanelFillBrush` | `#E0060A10` | Section panels (E0 alpha) |
+| `CardFillBrush` | `#E00A1018` | Cards inside panels |
+| `CardEdgeBrush` | `#5A00E8FF` (5A alpha) | Card outlines |
+
+### Background composition
+
+```mermaid
+flowchart TD
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+
+    Layer1[Top: #010205 deep abyss]:::accent --> Layer2
+    Layer2[Mid-top: #031018 hull blue]:::accent --> Layer3
+    Layer3[Mid: #041C2A turbine cyan]:::accent --> Layer4
+    Layer4[Bottom: #060A10 grounding]:::accent
+```
+
+Above the gradient sits a **42 × 42 cyan grid** at 8% opacity, mask-faded toward the bottom. The grid registers visual scale and gives the eye something to track during slow data transitions.
 
 ---
 
-## Typography
+## 3. Typography
 
-| Surface | Typeface | Notes |
-|---|---|---|
-| WinUI Shell headings | Bahnschrift SemiCondensed | Win32 system font, no install required |
-| WinUI Shell body | Segoe UI Variable Display | Windows 11 variable font |
-| Browser dashboard | Segoe UI Variable Display, Bahnschrift, Segoe UI (fallback chain) | CSS `font-family` in `styles.css` |
-| Eyebrow labels | Any of the above, `letter-spacing: 0.22em`, `text-transform: uppercase` | Eyebrow pattern for section identification |
+| Style | Font | Size | Tracking | Use |
+| --- | --- | --- | --- | --- |
+| Hero | Bahnschrift SemiCondensed | 28 pt | normal | Page title |
+| Section header | Bahnschrift SemiCondensed | 17 pt | 80% | Destination headers |
+| Eyebrow | Bahnschrift SemiCondensed | 12 pt | 160% | Section labels above headers |
+| Body | Bahnschrift SemiCondensed | 14 pt | normal | Default text |
+| Data | Consolas | 13 pt | normal | Tabular figures, ids, counts |
 
-All type is set in color `#E6FCFF` (white-cyan) on dark backgrounds. Muted secondary text uses `#75c5cf` or `#A8DCFF`. Corner radius is **0 px** throughout — the Tron aesthetic requires hard rectangular edges.
+Bahnschrift SemiCondensed ships with Windows 10/11 and is reliably present. The browser CSS lists `Bahnschrift, "Bahnschrift SemiCondensed", "Segoe UI", system-ui` as the stack so non-Windows visitors degrade gracefully.
 
 ---
 
-## Grid backdrop
+## 4. Hard rules
 
-The browser dashboard renders a procedural CSS grid over the full viewport:
+> **R1 — No corner radii.**
+> Every `CornerRadius` in the shell and every `border-radius` in CSS is `0`. The product reads as Tron, not Fluent.
+
+> **R2 — No oval shapes.**
+> No pill buttons, no circular avatars. If something is round, it gets rebuilt.
+
+> **R3 — Cyan border = interactive.**
+> Anything the operator can act on has the accent border. Static text does not. Hover/focus state intensifies to `ShellAccentBrightBrush`.
+
+> **R4 — Motion is feedback, not decoration.**
+> Animations exist to confirm that an action happened or that the surface is alive (live clock, accent pulse, focus outline, value transitions on telemetry). Pure decoration is forbidden.
+
+> **R5 — Honor `prefers-reduced-motion`.**
+> All motion is opt-out via the OS / browser preference. The CSS has a `@media (prefers-reduced-motion: reduce)` block that disables every animation.
+
+```mermaid
+flowchart LR
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+    classDef bad fill:#1a0008,stroke:#FF6A80,color:#FFC0CB;
+
+    Allowed[ALLOWED]:::good --> A1[hard edges]
+    Allowed --> A2[cyan glow on hover]
+    Allowed --> A3[live clock animation]
+    Allowed --> A4[accent border pulse on focus]
+    Allowed --> A5[smoothed telemetry transitions]
+
+    Forbidden[FORBIDDEN]:::bad --> F1[rounded corners]
+    Forbidden --> F2[gradient buttons]
+    Forbidden --> F3[purely decorative motion]
+    Forbidden --> F4[oval avatars or chips]
+    Forbidden --> F5[skeuomorphic shadows]
+```
+
+---
+
+## 5. Shell consumption
+
+All tokens live in [`src/MasterControlShell/App.xaml`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/src/MasterControlShell/App.xaml). The shell uses **implicit styles** (no `x:Key`) so any unstyled control automatically renders Tron.
+
+### Implicit overrides
+
+| Control | Why overridden |
+| --- | --- |
+| `TextBlock` | Default theme brushes are Fluent grey |
+| `Button` | Pill default → flat with cyan border |
+| `ToggleSwitch` | Round thumb → square thumb |
+| `CheckBox` | Round corners default |
+| `RadioButton` | Circular by default; remapped to square |
+| `ComboBoxItem` | Hover state defaults to Fluent grey |
+| `ListViewItem` | Selection accent defaults to Fluent accent |
+
+### Theme-brush remap
+
+Fluent theme brushes (`TextFillColorPrimaryBrush`, `ControlFillColorDefaultBrush`, `AccentFillColorDefaultBrush`, etc.) are remapped to the Tron palette so any third-party WinUI control that picks up theme brushes still renders correctly.
+
+```xml
+<!-- App.xaml excerpt -->
+<SolidColorBrush x:Key="TextFillColorPrimaryBrush" Color="#E6FCFF" />
+<SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#00F6FF" />
+<SolidColorBrush x:Key="ControlFillColorDefaultBrush" Color="#0A1018" />
+```
+
+---
+
+## 6. Browser consumption
+
+[`resources/web/styles.css`](https://github.com/flynn33/Master-Control-Orchestration-Server/blob/main/resources/web/styles.css) mirrors the same tokens as CSS variables and adds a polish layer.
+
+### Token mirror
 
 ```css
-.grid-backdrop {
-  background-image:
-    linear-gradient(rgba(0, 242, 255, 0.08) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(0, 242, 255, 0.08) 1px, transparent 1px);
-  background-size: 42px 42px;
-  mask-image: linear-gradient(180deg, rgba(0,0,0,0.8), transparent);
+:root {
+  --accent: #00F6FF;
+  --accent-bright: #7DFFFF;
+  --hot-glow: rgba(0, 246, 255, 0.13);
+  --text-primary: #E6FCFF;
+  --text-muted: #8CB7C4;
+  --text-faint: #6A8B95;
+  --success: #1CF2C1;
+  --warning: #FFC857;
+  --danger: #FF6A80;
+  --panel-fill: rgba(6, 10, 16, 0.88);
+  --card-fill: rgba(10, 16, 24, 0.88);
+  --card-edge: rgba(0, 232, 255, 0.35);
 }
 ```
 
-Cyan grid lines at 8% opacity on the `#071018` deep background, fading to transparent at the bottom. This is the browser dashboard's equivalent of the PHASE-13 planned Tron grid HLSL shader in the WinUI Shell.
+### Polish layer
 
----
+- **Focus-visible outlines** on every interactive element (no outline removal — accessibility requirement)
+- **Accent pulse animation** on the focused destination tab
+- **`<dialog>::backdrop`** blur for modal drawers
+- **Reduced-motion media query** that disables every animation
+- **Selection color** remapped to cyan-on-deep-blue
 
-## Motion semantics
-
-Motion in MCOS UIs is **feedback, not decoration**. Animation communicates state changes; it does not run continuously for visual effect.
-
-| Animation | Trigger | Duration | Surface |
-|---|---|---|---|
-| State chip color transition | Pool state machine transition | 150 ms ease-out | Both |
-| Saturation gauge fill | Snapshot tick (every 5 s) | 300 ms linear | Browser dashboard |
-| Activity stream append | New event via SSE push | Instant insert, 200 ms fade-in | Both |
-| Health badge pulse | `degraded` or `unknown` state | 1.5 s infinite pulse at 50% opacity | Both |
-| Focus ring | Keyboard navigation | Instant | Both |
-
-`prefers-reduced-motion` is respected. All animations are suppressed when the OS preference is set.
-
----
-
-## Activity stream and sparklines
-
-### Browser dashboard (current)
-
-The browser dashboard renders the activity event ring as a `<div>` list updated on each SSE push. Events are color-coded by severity:
-
-| Severity | Color |
-|---|---|
-| `info` | `#00F6FF` (cyan) |
-| `warn` | `#ff00d9` (magenta) |
-| `error` | `#ff00d9` bright |
-| `critical` | `#ff00d9` + bold chip |
-
-Per-pool saturation is shown as a `<progress>` bar with a CSS gradient fill from `#1cf2c1` to `#00f6ff` for healthy pools, transitioning to `#ff00d9` above 80% saturation.
-
-### WinUI Shell (current)
-
-The shell renders activity and saturation via XAML primitives — `ItemsControl` and `ProgressBar`. These re-layout on each snapshot tick. This is the baseline rendering. PHASE-13 targets replacing these with Direct2D / Win2D surfaces.
-
----
-
-## PHASE-13 deferred surfaces
-
-PHASE-13 (Win2D / Direct2D rendering in the WinUI Shell) is **indefinitely deferred** pending operator priority authorization. It is reserved as a phase-ID slot.
-
-When it ships, it will replace four XAML surfaces with Direct2D equivalents:
-
-```mermaid
-%%{init: {'theme':'dark', 'themeVariables': {'primaryColor': '#031018', 'primaryTextColor': '#E6FCFF', 'primaryBorderColor': '#00f6ff', 'lineColor': '#5A00E8', 'secondaryColor': '#031827', 'tertiaryColor': '#0a1018'}}}%%
-flowchart LR
-    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF,stroke-width:2px;
-    classDef pool fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
-    classDef gov fill:#1a0a18,stroke:#ff00d9,color:#ffd1f3;
-    classDef store fill:#0a0a1a,stroke:#5a00e8,color:#d4c4ff;
-
-    subgraph Today[Today - XAML primitives]
-        X1[TextBlock - pool telemetry numbers]:::gov
-        X2[Border - static background]:::gov
-        X3[ItemsControl - activity list rebuild]:::gov
-        X4[ProgressBar - pool saturation]:::gov
-    end
-
-    subgraph Phase13[PHASE-13 deferred - Win2D + Direct2D]
-        W1[CanvasControl per-pool card<br/>CPU + RAM sparklines at 60Hz]:::pool
-        W2[CanvasAnimatedControl<br/>Tron grid HLSL procedural shader]:::pool
-        W3[SwapChainPanel<br/>Activity stream scrolling log]:::pool
-        W4[Win2D animated rings<br/>Pool saturation gauges]:::pool
-    end
-
-    X1 -.->|replaces| W1
-    X2 -.->|replaces| W2
-    X3 -.->|replaces| W3
-    X4 -.->|replaces| W4
+```css
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
 ```
 
-| Surface | Current | PHASE-13 target |
-|---|---|---|
-| Per-pool telemetry | TextBlock numbers | `CanvasControl` CPU + RAM sparklines at 60 Hz |
-| Tron grid backdrop | Static `Border` background | Procedural HLSL fragment shader via `CanvasAnimatedControl` |
-| Activity stream | `ItemsControl` rebuild per tick | `SwapChainPanel` scrolling log, Direct2D WriteUtf8 text |
-| Pool saturation | `ProgressBar` | Win2D animated arc rings |
+---
 
-PHASE-13 does not change the browser dashboard — that surface already uses `<canvas>` for sparklines and CSS for the grid backdrop.
+## 7. Component states — visual reference
+
+```mermaid
+flowchart LR
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef warn fill:#1a0f00,stroke:#FFC857,color:#FFE6BF;
+    classDef good fill:#031a14,stroke:#1CF2C1,color:#a8efe0;
+    classDef faint fill:#0a1018,stroke:#5A00E8,color:#8CB7C4;
+
+    Default[default<br/>cyan border]:::accent
+    Hover[hover<br/>brighter cyan + glow]:::accent
+    Active[active<br/>sustained brightness]:::accent
+    Focus[focus<br/>pulsing outline]:::accent
+    Disabled[disabled<br/>faint cyan + muted text]:::faint
+    Success[success state<br/>green-cyan accent]:::good
+    Warning[warning state<br/>amber accent]:::warn
+```
 
 ---
 
-## Badge colors in this wiki
+## 8. Activity stream colors
 
-The shields.io badges at the top of each wiki page follow the same palette:
+The activity ring's status-class colors are wired to the same palette:
 
-| Badge color | Hex | Meaning |
-|---|---|---|
-| Cyan | `#00f6ff` | Primary / current / active |
-| Purple | `#5a00e8` | Framework / architectural |
-| Neon green | `#1cf2c1` | Shipped / healthy / count |
-| Magenta | `#ff00d9` | Warn / deferred / governance |
-| Orange | `#ff8c00` | Channel / alpha / beta label |
-| Deep navy | `#031018` | Neutral / platform label |
+| Status class | CSS variable | Hex | Stream UI |
+| --- | --- | --- | --- |
+| `2xx` | `--accent` | `#00F6FF` | Cyan accent on left edge |
+| `3xx` | `--text-muted` | `#8CB7C4` | Muted cyan |
+| `4xx` | `--warning` | `#FFC857` | Amber edge |
+| `5xx` | `--danger` | `#FF6A80` | Red edge |
+
+See [Telemetry & Activity](Telemetry-and-Activity) for the activity event taxonomy.
 
 ---
 
-## Related pages
+## 9. Spacing & layout
 
-[Dashboard](Dashboard) · [Architecture](Architecture) · [Remote Client](Remote-Client) · [Worker Pools](Worker-Pools) · [Sub-Agents](Sub-Agents) · [Versions](Versions)
+| Token | Value | Use |
+| --- | --- | --- |
+| `--space-xs` | `4px` | Inline gaps |
+| `--space-s` | `8px` | Tight stacks |
+| `--space-m` | `16px` | Card padding |
+| `--space-l` | `24px` | Section gutters |
+| `--space-xl` | `32px` | Page margins |
+
+### Card composition
+
+```mermaid
+flowchart LR
+    classDef card fill:#0a1018,stroke:#00E8FF,color:#E6FCFF,stroke-width:2px;
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+
+    Panel[Panel #060A10<br/>32px gutter]:::accent --> Card[Card #0A1018<br/>16px padding<br/>cyan edge]:::card
+    Card --> Header[Section header<br/>Bahnschrift 17pt 80% tracking]:::accent
+    Card --> Body[Body text<br/>Bahnschrift 14pt]:::accent
+```
+
+---
+
+## 10. Accessibility
+
+| Concern | Behavior |
+| --- | --- |
+| Contrast | Body text (`#E6FCFF` on `#0A1018`) measures **17.4:1** — exceeds WCAG AAA |
+| Focus | `:focus-visible` outlines on every interactive element, never removed |
+| Motion | All animations respect `prefers-reduced-motion: reduce` |
+| Keyboard | Tab order matches visual order; no traps |
+| Color | Status not conveyed by color alone — every state has a text label and/or icon |
+
+The palette was tuned to maintain contrast against the dark background. Any new color introduced must clear at least **WCAG AA** for body text and **AAA** for headers against `#0A1018`.
+
+---
+
+## 11. Adding a new component
+
+```mermaid
+flowchart TD
+    classDef accent fill:#031018,stroke:#00F6FF,color:#E6FCFF;
+    classDef good fill:#031a14,stroke:#1cf2c1,color:#a8efe0;
+
+    Spec[Component spec] --> Tokens{uses existing tokens?}
+    Tokens -->|yes| Build[implement against tokens]:::good
+    Tokens -->|no, propose new| Justify[justify the new token]:::accent
+    Justify --> Approve{accent / motion / corner rules ok?}
+    Approve -->|no| Reject[reject — adapt to existing tokens]:::accent
+    Approve -->|yes| AddToken[add token to App.xaml + styles.css]:::accent
+    AddToken --> Build
+    Build --> Test[verify in shell + browser]:::good
+    Test --> Done[ship]:::good
+```
+
+When in doubt: smaller surface area beats more tokens. The catalog above is comprehensive enough for every operator surface in v0.5.0.
+
+---
+
+## 12. See also
+
+- [Architecture](Architecture) — surfaces this theme runs on
+- [Telemetry & Activity](Telemetry-and-Activity) — color codes wired to palette
+- [Operations](Operations) — packaging includes the theme assets
+- [Troubleshooting](Troubleshooting) — Tron palette looks washed out (§14)
