@@ -256,6 +256,34 @@ The bridge requires explicit confirmation for this destructive operation.
 | `500` | Runtime exception or operation failure. |
 | `503` | Gateway queue saturation or unavailable backend where applicable. |
 
+## Working-Alpha Response Fields
+
+Fields and tools added for working-alpha acceptance (all additive / back-compat):
+
+- **`GET /api/discovery` and `/.well-known/mcos.json`** carry a top-level
+  `server` object (`product`, `role`, `version`, `instanceId`, `networkMode`)
+  alongside `gateway` and `admin`.
+- **`GET /api/onboarding/{clientType}`** carries an `mcp` object
+  (`url`, `transport`, `protocolVersion`) in addition to `gatewayMcpUrl`.
+- **`GET /api/health/summary`** carries a `workingAlpha` object: a fail-closed
+  readiness report with `ready`, `blockingIssues[]` (stable machine-readable
+  `id` / `category` / `state`), and a per-signal `signals[]` provenance list. It
+  is independent of the setup-completion readiness model and never gates
+  `POST /api/setup/complete`.
+- **LAN client config bundle** (`GET /api/clients/{id}/config`) includes absolute
+  `gatewayUrl`, `heartbeatUrl`, `telemetryHeartbeatUrl`, and `discoveryUrl` plus
+  an `onboarding` reference in addition to `mcosServer` and `identification`.
+- **`local-database` MCP tools** (read-only SQLite): `db.status`,
+  `db.list_tables`, `db.describe_table`, `db.query_readonly`. Mutating SQL,
+  multiple statements, and ATTACH/DETACH are rejected; results are row-limited
+  and time-bounded.
+- **Bootstrapper `validate --json`** carries a per-surface `bindings` object
+  (`admin` / `gateway` / `beacon` / `mdns`) with `firewall` / `urlAcl` verdicts
+  (`passed` / `optionalMissing` / `failed`) plus `required` / `present` flags.
+
+See [Working-Alpha Acceptance](Working-Alpha-Acceptance) for the certification
+harness that exercises these.
+
 ## Related Pages
 
 [Configuration](Configuration) |

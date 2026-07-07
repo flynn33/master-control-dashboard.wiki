@@ -31,6 +31,7 @@
 **Maintain**
 - [Maintenance](Maintenance)
 - [Operations](Operations)
+- [Working-Alpha Acceptance](Working-Alpha-Acceptance)
 - [Release Gate](Release-Gate)
 - [Infrastructure](Infrastructure)
 - [Automation](Automation)
